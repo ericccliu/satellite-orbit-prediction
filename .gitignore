@@ -1,0 +1,49 @@
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local IDE and agent state
+.idea/
+.vscode/
+.agents/
+.codex/
+advice_*.txt
+AGENTS.md
+.github/copilot-instructions.md
+
+# Downloaded third-party distributions
+gmat-win-R*/
+*.rar
+*.7z
+
+# Runtime data and generated artifacts
+data/
+checkpoints/
+results/
+logs/
+models/
+gmat_orbit_*/
+*.parquet
+*.feather
+*.npy
+*.npz
+val.html
+val_res.html
+val_res_fixed.html
+validation.html
+val_res.csv
+val_res_fixed.csv
+validation.csv
+threejs_orbit_viewer.html
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini

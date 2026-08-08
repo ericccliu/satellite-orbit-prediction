@@ -1,0 +1,4 @@
+# Optional acceleration, environmental data, and propagation backends.
+faiss-cpu
+geomagindices
+poliastro

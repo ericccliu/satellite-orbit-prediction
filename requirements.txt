@@ -1,0 +1,15 @@
+aiohttp
+matplotlib
+numpy
+pandas
+plotly
+pyarrow
+pytest
+scikit-learn
+scipy
+sgp4
+skyfield
+tenacity
+torch
+torch-geometric
+tqdm
