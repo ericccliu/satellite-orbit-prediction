@@ -278,7 +278,6 @@ sgp4-fix/
 ├── data/                        # 本地数据缓存（不入库）
 ├── checkpoints/                 # 训练检查点（不入库）
 └── .github/
-    └── copilot-instructions.md  # AI 代理指南
 ```
 
 ## 参考文档
@@ -289,7 +288,6 @@ sgp4-fix/
 | `CONSTELLATION_PREDICTION_GUIDE.md` | 星座预测指南 |
 | `ORBIT_GENERATION_GUIDE.md` | 轨道生成指南 |
 | `ANIMATION_GUIDE.md` | 动画可视化指南 |
-| `.github/copilot-instructions.md` | AI 代理指南 |
 
 ## 许可证
 
