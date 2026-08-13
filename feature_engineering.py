@@ -4,7 +4,7 @@ Feature engineering utilities (space weather, RTN helpers, etc.).
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import os
 import pandas as pd
 from functools import lru_cache
@@ -26,12 +26,18 @@ SPACE_WEATHER_COLUMNS = ("f107", "Ap")
 def _to_datetime(value) -> datetime:
     """
     Convert various timestamp objects (Skyfield Time, astropy Time, pandas Timestamp, etc.)
-    into naive UTC datetimes, falling back to datetime.utcnow() if everything fails.
+    into naive UTC datetimes. Invalid timestamps are rejected rather than being
+    replaced with wall-clock time, which would leak a different forecast origin.
     """
+    def as_naive_utc(out: datetime) -> datetime:
+        if out.tzinfo is not None:
+            out = out.astimezone(timezone.utc).replace(tzinfo=None)
+        return out
+
     # Skyfield Time
     if hasattr(value, "utc_datetime"):
         try:
-            return value.utc_datetime().replace(tzinfo=None)
+            return as_naive_utc(value.utc_datetime())
         except Exception:
             pass
 
@@ -40,8 +46,8 @@ def _to_datetime(value) -> datetime:
         try:
             out = value.to_datetime()
             if isinstance(out, datetime):
-                return out.replace(tzinfo=None)
-            return datetime.fromisoformat(str(out))
+                return as_naive_utc(out)
+            return as_naive_utc(datetime.fromisoformat(str(out)))
         except Exception:
             pass
 
@@ -51,23 +57,22 @@ def _to_datetime(value) -> datetime:
             try:
                 out = getattr(value, attr)()
                 if isinstance(out, datetime):
-                    return out.replace(tzinfo=None)
+                    return as_naive_utc(out)
             except Exception:
                 continue
 
     # plain datetime
     if isinstance(value, datetime):
-        return value.replace(tzinfo=None)
+        return as_naive_utc(value)
 
     # ISO string
     if isinstance(value, str):
         try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=None)
+            return as_naive_utc(datetime.fromisoformat(value.replace("Z", "+00:00")))
         except Exception:
             logger.debug("Failed to parse ISO timestamp: %s", value)
 
-    logger.debug("Falling back to current UTC for timestamp %s", value)
-    return datetime.utcnow()
+    raise ValueError(f"Unsupported or invalid UTC timestamp: {value!r}")
 
 
 def get_space_weather_features(
@@ -261,6 +266,24 @@ def _load_space_weather_cache() -> pd.DataFrame | None:
     path = getattr(config, 'SPACE_WEATHER_CACHE_FILE', 'data/space_weather_indices.csv')
     if not os.path.exists(path):
         return None
+    try:
+        frame = pd.read_csv(path)
+        if 'timestamp' not in frame.columns:
+            raise ValueError("cache is missing timestamp column")
+        timestamps = pd.to_datetime(frame['timestamp'], errors='coerce', utc=True)
+        if timestamps.isna().any():
+            bad_count = int(timestamps.isna().sum())
+            raise ValueError(f"cache contains {bad_count} invalid timestamp(s)")
+        frame = frame.copy()
+        frame['timestamp'] = timestamps.dt.tz_convert(None)
+        for column in SPACE_WEATHER_COLUMNS:
+            if column in frame.columns:
+                frame[column] = pd.to_numeric(frame[column], errors='coerce')
+        frame = frame.drop_duplicates(subset=['timestamp'], keep='last')
+        return frame.sort_values('timestamp').reset_index(drop=True)
+    except Exception as exc:
+        logger.warning("读取空间天气缓存失败: %s", exc)
+        return None
 
 
 @lru_cache(maxsize=8)
@@ -280,8 +303,3 @@ def _fetch_geomag_block(datetimes: tuple) -> pd.DataFrame:
     except TypeError:
         # 回退不带 smooth 参数的旧版本调用
         return geomagindices.get_indices(list(datetimes))
-        df = pd.read_csv(path, parse_dates=['timestamp'])
-        return df
-    except Exception as e:
-        logger.warning("读取空间天气缓存失败: %s", e)
-        return None

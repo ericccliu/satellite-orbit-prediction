@@ -133,7 +133,7 @@ def test_checkpoint_normalization_scales_are_authoritative() -> None:
         service._state_scales_for_dataset(mismatched_dataset)
 
 
-def test_shipped_teacher_checkpoint_loads_with_a_complete_contract() -> None:
+def test_legacy_residual_checkpoint_rejects_tle_only_zero_history() -> None:
     checkpoint = Path(__file__).with_name("models") / "best_model_residual.pth"
     if not checkpoint.is_file():
         pytest.skip("optional teacher checkpoint is not included in the source repository")
@@ -158,16 +158,60 @@ def test_shipped_teacher_checkpoint_loads_with_a_complete_contract() -> None:
         device="cpu",
     )
 
-    service.satellite_db = satellites
+    with pytest.raises(RuntimeError, match="all-zero residual input"):
+        service.satellite_db = satellites
 
-    assert service._model is not None
-    assert service._expected_input_dim == 6
-    assert service._expected_edge_attr_dim == 21
-    assert service._model_seq_len == 6
-    assert service._model_pred_len == 24
 
-    predictions = service.predict_orbits(["CONTRACT-SAT"], prediction_horizon=6)
-    assert len(predictions["CONTRACT-SAT"]["mean_trajectory"]) == 6
+def test_causal_residual_checkpoint_accepts_sgp4_absolute_history() -> None:
+    positions = np.tile(np.array([[7000.0, 0.0, 0.0]]), (4, 1))
+    velocities = np.tile(np.array([[0.0, 7.5, 0.0]]), (4, 1))
+    satellites = pd.DataFrame(
+        {
+            "positions": [positions],
+            "velocities": [velocities],
+            "sgp4_positions": [positions.copy()],
+            "sgp4_velocities": [velocities.copy()],
+        }
+    )
+    contract = {
+        "task_mode": "tle_only",
+        "input_mode": "sgp4_absolute",
+        "graph_state_source": "sgp4_absolute",
+    }
+
+    mode = SatellitePredictionService._validate_input_source_contract(
+        satellites, contract, "residual"
+    )
+
+    assert mode == "sgp4_absolute"
+
+
+def test_input_normalization_contract_rejects_nonpositive_scales() -> None:
+    positions = np.tile(np.array([[7000.0, 0.0, 0.0]]), (2, 1))
+    velocities = np.tile(np.array([[0.0, 7.5, 0.0]]), (2, 1))
+    satellites = pd.DataFrame(
+        {
+            "positions": [positions],
+            "velocities": [velocities],
+            "sgp4_positions": [positions],
+            "sgp4_velocities": [velocities],
+        }
+    )
+    contract = {
+        "task_mode": "tle_only",
+        "input_mode": "sgp4_absolute",
+        "input_normalization": {
+            "enabled": True,
+            "representation": "sgp4_absolute",
+            "position_scale_km": 0.0,
+            "velocity_scale_km_s": 7.5,
+        },
+    }
+
+    with pytest.raises(RuntimeError, match="invalid position_scale_km"):
+        SatellitePredictionService._validate_input_source_contract(
+            satellites, contract, "residual"
+        )
 
 
 def test_checkpoint_time_step_rejects_misaligned_satellite_data() -> None:

@@ -73,8 +73,13 @@ class Config:
     
     # 残差学习模式：HPOP 启用时自动为 True
     RESIDUAL_LEARNING: bool = True
+    # Causal deployment contract.  ``tle_only`` models may consume only values
+    # available at forecast time; their history is the SGP4 absolute state while
+    # the supervised target may still be numerical-minus-SGP4 residuals.
+    TASK_MODE: str = 'tle_only'  # 'tle_only' | 'tracking_assisted'
+    MODEL_INPUT_MODE: str = 'sgp4_absolute'  # 'sgp4_absolute' | 'residual_history' | 'target_absolute'
 
-    # 残差模式保护开关：当基线与目标几乎一致时自动回退为绝对模式
+    # 残差标签准入阈值：拒绝完全退化为 SGP4 的伪数值标签；合同通过后不再静默降级。
     BASELINE_SAFETY_CHECK: bool = True
     BASELINE_POS_TOL_KM: float = 1e-3        # 位置相似判定阈值（km），默认1米
     BASELINE_VEL_TOL_KM_S: float = 1e-6      # 速度相似判定阈值（km/s）
@@ -199,6 +204,10 @@ class Config:
     # 数据配置
     TOTAL_HOURS: int = 64  # 使用更长的时间序列数据进行训练
     TIME_STEP_HOURS: float = 0.1  # 每步时间间隔（小时）
+    # None 表示运行时当前 UTC；可设 ISO-8601 UTC 时间以复现实验时间轴。
+    PROPAGATION_START_UTC: str | None = None
+    # Windows spawn 会为每个 SGP4 worker 重载 Torch/SciPy，短任务默认串行更快且更稳。
+    SGP4_PARALLEL_WORKERS: int = 1
     # 数据清洗与分层抽样
     ENABLE_DATA_CLEANING: bool = True
     CLEAN_VELOCITY_RANGE_KM_S: tuple = (6.5, 8.5)   # 速度模长合理范围（LEO经验值）
@@ -213,6 +222,10 @@ class Config:
     MAX_NODES_PER_STRATUM: int | None = None        # 每个层（plane_id,alt_bin,inc_bin）最多节点数
     # 划分模式：'stratified'（默认按层均衡）| 'shell_holdout'（整壳层/分箱留出做验证）
     SPLIT_MODE: str = 'stratified'
+    # Optional categorical column used as the primary split stratum.  The
+    # multi-constellation benchmark uses ``constellation_id`` so every group
+    # contributes complete, satellite-disjoint validation units.
+    SPLIT_GROUP_COLUMN: str | None = None
     SATELLITE_LEVEL_ISOLATION: bool = True
     HOLDOUT_ALT_BINS: tuple = tuple()               # 留出验证的 alt_bin 值集合（可空）
     HOLDOUT_INC_BINS: tuple = tuple()               # 留出验证的 inc_bin 值集合（可空）

@@ -1256,6 +1256,9 @@ class GMATBackend:
                 self.settings.atmosphere_model if prop_config.include_drag else "None"
             ),
             "space_weather_mode": self.settings.space_weather_mode,
+            # A fingerprint proves equality but cannot explain why two
+            # satellites use different ballistic or SRP assumptions.
+            "force_model": force_payload,
             "environment": inventory,
         }
 

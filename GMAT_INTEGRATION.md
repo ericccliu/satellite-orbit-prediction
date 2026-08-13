@@ -47,7 +47,21 @@ config.ALLOW_EXPERIMENTAL_NUMERICAL_LABELS = True
 python .\train_model.py --hpop-backend gmat --allow-gmat-tle-experiment --allow-experimental-numerical-labels
 ```
 
-Rows are marked `label_source=gmat_tle_experimental`. The target is computed as `GMAT high - GMAT SPICESGP4` in EarthICRF and differentially anchored to the Skyfield GCRS baseline. This removes the direct frame-implementation offset but is not a rigorous EarthICRF-to-GCRS vector transformation. GMAT stays single-process so Windows spawn cannot lose runtime configuration.
+Rows are marked `label_source=gmat_tle_experimental`. The target is computed as `GMAT high - GMAT SPICESGP4` in EarthICRF and differentially anchored to the Skyfield GCRS baseline. This removes the direct frame-implementation offset but is not a rigorous EarthICRF-to-GCRS vector transformation. GMAT stays single-process so Windows spawn cannot lose runtime configuration. Provenance includes both the force-model fingerprint and its readable gravity/drag/SRP/third-body, mass, area, Cd, and Cr assumptions; do not mix unexplained fingerprints in one training set.
+
+### Small causal training and forecast check
+
+Keep the checkpoint and generated artifacts under `results/` so a smoke run cannot overwrite production models. For comparisons, generate and freeze the dataset first; every candidate must reload the same bytes:
+
+```powershell
+python .\train_model.py --tle-file data\smoke.tle --hpop-backend gmat --allow-gmat-tle-experiment --allow-experimental-numerical-labels --start-time-utc 2026-08-09T02:15:00Z --total-hours 3 --time-step-hours 0.1 --prepare-only --processed-output results\smoke\processed.json
+python .\train_model.py --data-file results\smoke\processed.json --hpop-backend gmat --allow-gmat-tle-experiment --allow-experimental-numerical-labels --seq-len 4 --pred-len 6 --max-epochs 2 --small-model --batch-size 4 --no-amp --full-horizon-only --output-model results\smoke\best.pth
+python .\predict_constellation.py --tle-file data\smoke.tle --model residual --model-path results\smoke\best.pth --horizon 6 --total-hours 3 --batch-size 1 --device cpu --output results\smoke\forecast.csv --format csv
+```
+
+Training may use explicitly gated GMAT targets, but forecasting constructs only causal SGP4 inputs. The forecast CSV records `reference_source`; when it is `sgp4_absolute`, reported RMS values measure correction magnitude relative to SGP4, not error against truth. For an accuracy check, propagate or load an independent reference at the exact forecast timestamps and report model-versus-reference beside SGP4-versus-reference. A one-satellite short-arc smoke result validates plumbing only and must not be presented as generalization evidence.
+
+For a paired comparison on one frozen processed dataset, train with `--full-horizon-only`, then run `compare_baselines.py` with repeatable `--checkpoint NAME=PATH` arguments. It evaluates SGP4 zero correction, global and constellation-conditioned training means and Ridge regressions, and every supplied neural checkpoint on the same satellite-disjoint validation windows. The JSON hashes all inputs and records global, forecast-prefix, per-lead, per-constellation, and per-satellite metrics plus label-minus-SGP4 difficulty. See [`BENCHMARKS.md`](BENCHMARKS.md) for the current controlled result and its limitations.
 
 ## Precision limits and next validation
 

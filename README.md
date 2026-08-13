@@ -4,7 +4,7 @@
 
 基于**时空图神经网络**的 LEO 卫星轨道预测系统，支持两种模型架构。
 
-**核心原理**：系统学习 SGP4 基线与 HPOP 高精度传播之间的**残差修正量**，推理时通过 `预测 = SGP4 + 模型(残差修正) ≈ HPOP 精度`。
+**核心原理**：系统学习 SGP4 基线与指定数值传播器/精密星历之间的**残差代理量**，推理时计算 `预测 = SGP4 + 模型残差`。这只表示对训练标签源的近似；TLE 种子生成的数值轨道不等同于真实轨道，也不保证达到精密定轨精度。
 
 **模型架构**（通过 `config.MODEL_ARCHITECTURE` 切换）：
 - **OrbitalTransformer**（默认，推荐）：并行图卷积 + RoPE 时间注意力 + DMS 交叉注意力解码器，无自回归误差累积
@@ -29,6 +29,15 @@ python .\start_training.py
 # 直接训练（非交互，默认使用 OrbitalTransformer）
 python .\train_model.py
 
+# 隔离的小规模 GMAT 残差训练（不会覆盖 models/ 下的正式检查点）
+python .\train_model.py --tle-file data\smoke.tle --hpop-backend gmat --allow-gmat-tle-experiment --allow-experimental-numerical-labels --total-hours 3 --time-step-hours 0.1 --seq-len 4 --pred-len 6 --max-epochs 2 --small-model --batch-size 4 --no-amp --full-horizon-only --output-model results\smoke\best.pth
+
+# 使用同一份本地 TLE 做因果预报；在线输入只生成 SGP4，不生成未来 GMAT 标签
+python .\predict_constellation.py --tle-file data\smoke.tle --model residual --model-path results\smoke\best.pth --horizon 6 --total-hours 3 --batch-size 1 --device cpu --output results\smoke\forecast.csv --format csv
+
+# 在同一卫星划分和完整预测时域上比较 SGP4、训练均值、Ridge 与多个检查点
+python .\compare_baselines.py --data-file results\benchmark\processed_satellites.json --source-tle results\benchmark\benchmark.tle --checkpoint transformer=results\benchmark\transformer.pth --checkpoint stgnn=results\benchmark\stgnn.pth --allow-gmat-tle-experiment --allow-experimental-numerical-labels --output results\benchmark\comparison.json
+
 # 使用旧版 STGNN 架构训练
 python .\train_model.py --model-arch stgnn
 
@@ -47,6 +56,12 @@ python .\visualize_orbit.py --satellite-ids STARLINK-34944 --predict --output or
 # 检查 HPOP 后端可用性
 python -c "from hpop_propagator import check_hpop_backends; print(check_hpop_backends())"
 ```
+
+本地 TLE 预报结果中的 `reference_source=sgp4_absolute` 表示 CLI 的 RMS 是“模型预报与 SGP4 基线之差”，不是相对真实轨道的精度。科学评估必须在相同 UTC 时间戳上另取 GMAT 数值轨道或（优先）独立 POD/OEM/SP3/CPF 星历，并单独比较“模型对参考”与“SGP4 对参考”。
+
+`compare_baselines.py` 只接受共享 v3 数据合同且以 `--full-horizon-only` 训练的检查点。统计基线只使用训练卫星和因果 SGP4 历史；评估输出全局、预测前缀、逐预测步、逐星座及逐卫星的位置/速度 3D RMS、MAE、P95、相对 SGP4 技能分数，以及数据、TLE、筛选清单和检查点 SHA-256。负技能分数表示该方法比不修正的 SGP4 更差。当前受控实验结果和限制见 [`BENCHMARKS.md`](BENCHMARKS.md)。
+
+默认 `DETERMINISTIC_TRAINING=True` 时，CUDA 关闭 flash/memory-efficient SDPA 并使用 math SDPA，以换取可重复训练；checkpoint 会记录随机种子、cuDNN、matmul precision 和实际 SDPA 后端。仅在明确接受不可逐位复现时才关闭该选项以追求速度。
 
 ## 系统架构
 
@@ -76,9 +91,10 @@ python -c "from hpop_propagator import check_hpop_backends; print(check_hpop_bac
 | 参数 | 说明 |
 |------|------|
 | `RESIDUAL_LEARNING` | 布尔值，启用残差模式（需存在基线数据） |
-| `BASELINE_SAFETY_CHECK` | 自动检测 positions ≈ sgp4_positions（< 1mm）时回退为绝对模式 |
+| `TASK_MODE` | 默认 `tle_only`；仅允许使用预测起点可获得的数据 |
+| `MODEL_INPUT_MODE` | 默认 `sgp4_absolute`；未来目标仍可为数值传播器−SGP4 残差 |
 
-数据集自动根据可用列和 `RESIDUAL_LEARNING` 切换数据表示模式。
+输入与监督目标是两个独立合同。`tle_only` 残差模型读取 SGP4 绝对历史并预测未来残差；`residual_history` 仅适用于已有跟踪/数值历史的 `tracking_assisted` 任务。旧残差检查点若没有 `input_mode`，按 `residual_history` 解释；在线数据只有 SGP4 时会明确拒绝全零伪残差输入。
 
 ### 归一化（Scale 类）
 
@@ -127,9 +143,11 @@ python -c "from hpop_propagator import check_hpop_backends; print(check_hpop_bac
 
 ### 数据集约定与残差模式
 - `SatelliteDataset.__init__()` 自动检测列：`sgp4_positions` + `sgp4_velocities`（基线），`hpop_positions` + `hpop_velocities`（可选）
-- `data_representation` 字段：存在基线且 `RESIDUAL_LEARNING=True` 时为 'residual'，否则为 'absolute'
+- `data_representation` 描述监督目标；`input_mode` 独立描述历史输入，默认 `sgp4_absolute`
+- 图拓扑和边特征从 `sgp4_positions` 构建，避免把未来数值标签泄漏到模型输入
 - 归一化状态在**初始化时锁定**，防止配置漂移
-- 返回：`(features, targets, edge_index, edge_attr)` - DataLoader 必须使用 `collate_fn` 进行批处理
+- SGP4 输入使用 LEO 绝对尺度，残差目标使用仅由训练子集拟合的残差尺度
+- 返回字典包含 `input_features`、`target_features`、图序列和节点掩码；DataLoader 必须使用 `collate_fn`
 
 ### 图构建（策略模式）
 - 所有策略继承 `GraphBuilderStrategy.build_edges()` → 返回边对和属性
@@ -144,11 +162,11 @@ python -c "from hpop_propagator import check_hpop_backends; print(check_hpop_bac
 - 示例：`train_model.py` 中的 `_array_from_feather()` 处理 1D→[T,3] reshape
 
 ### 蒸馏流水线（run_two_stage.py）
-1. **阶段 1**：残差模式训练教师模型（学习 HPOP 修正）
-2. **阶段 2**：生成蒸馏数据 - 将历史输入教师模型，以绝对模式收集预测
+1. **阶段 1**：残差模式训练教师模型（学习已验证标签源相对 SGP4 的差异）
+2. **阶段 2**：只用显式 `sgp4_*` 历史输入教师模型，以绝对模式收集预测
 3. **阶段 3**：用（历史 + 教师预测）对训练学生模型
 
-**关键**：教师推理时使用 `INFERENCE_OUTPUT_MODE='absolute'` 在蒸馏期间自动叠加基线。
+**关键**：教师服务的公共输出已经是绝对 km/km/s 状态；蒸馏和可视化不得再次叠加 SGP4。
 
 ### 日志与调试
 - 所有状态消息使用 `logger`（来自 config.py），而非 `print()`
@@ -191,12 +209,12 @@ MAX_NODES_TRAIN = 800
 
 ## 训练与推理模式速查
 
-| 训练模式 | `RESIDUAL_LEARNING` | `INFERENCE_OUTPUT_MODE` | 推理行为 |
-|---------|---------------------|------------------------|---------|
-| 残差训练 | `True` | `'absolute'` | 输出 = SGP4 基线 + 模型残差 |
-| 残差训练 | `True` | `'residual'` | 仅输出残差（诊断用） |
-| 绝对训练 | `False` | `'absolute'` | 直接输出绝对 ECI |
-| 蒸馏后绝对 | `False` | `'absolute'` | 部署友好（脱离 SGP4） |
+| 任务 | 输入合同 | 目标 | 部署要求 |
+|------|----------|------|----------|
+| TLE-only 残差代理 | `sgp4_absolute` | 数值/精密−SGP4 | TLE、同版本 SGP4、匹配的检查点合同 |
+| 跟踪辅助残差 | `residual_history` | 未来残差 | 必须提供真实观测/数值历史，不能用零残差代替 |
+| 绝对训练 | `target_absolute` | 绝对 ECI | 输入源、坐标系和时间尺度须与检查点一致 |
+| 蒸馏后绝对 | `sgp4_absolute` 历史 | 教师绝对轨迹 | 学生检查点须携带蒸馏合同与尺度 |
 
 ## 性能优化
 
@@ -277,7 +295,7 @@ sgp4-fix/
 ├── requirements-optional.txt    # 可选传播/加速依赖
 ├── data/                        # 本地数据缓存（不入库）
 ├── checkpoints/                 # 训练检查点（不入库）
-└── .github/
+└── logs/                        # 运行日志（不入库）
 ```
 
 ## 参考文档
@@ -288,6 +306,7 @@ sgp4-fix/
 | `CONSTELLATION_PREDICTION_GUIDE.md` | 星座预测指南 |
 | `ORBIT_GENERATION_GUIDE.md` | 轨道生成指南 |
 | `ANIMATION_GUIDE.md` | 动画可视化指南 |
+| `BENCHMARKS.md` | 固定数据、多基线实验结果与科学限制 |
 
 ## 许可证
 
@@ -296,6 +315,22 @@ MIT License
 ## GMAT R2026a numerical propagation
 
 The optional local R2026a console backend, MSISE-00 support, bundled-data audit, scientific limitations, and explicit experiment flags are documented in [`GMAT_INTEGRATION.md`](GMAT_INTEGRATION.md). GMAT is never selected by `HPOP_BACKEND='auto'`, and TLE-seeded output is not treated as precision truth by default.
+
+For a reproducible local multi-constellation experiment, first select a
+hash-verified subset, then freeze processed labels before training any model:
+
+```powershell
+python .\prepare_tle_benchmark.py --snapshot tle_archive\celestrak\20260809T020346Z --groups oneweb iridium-NEXT globalstar orbcomm kuiper qianfan hulianwang --per-group 3 --start-time-utc 2026-08-09T02:15:00Z --max-tle-age-hours 72 --output-tle results\benchmark\selected.tle --output-manifest results\benchmark\selection.json
+python .\train_model.py --tle-file results\benchmark\selected.tle --hpop-backend gmat --allow-gmat-tle-experiment --allow-experimental-numerical-labels --start-time-utc 2026-08-09T02:15:00Z --total-hours 6 --time-step-hours 0.1 --prepare-only --processed-output results\benchmark\processed.json
+python .\train_model.py --data-file results\benchmark\processed.json --hpop-backend gmat --allow-gmat-tle-experiment --allow-experimental-numerical-labels --seq-len 6 --pred-len 18 --full-horizon-only --split-group-column constellation_id --small-model --no-amp --output-model results\benchmark\transformer.pth
+```
+
+`prepare_tle_benchmark.py` verifies the snapshot manifest and source-file
+hashes, filters stale TLEs, chooses a median-altitude shell, and maximizes RAAN
+separation. Names are emitted as `group::satellite`; preprocessing preserves
+the prefix as `constellation_id`, allowing a satellite-disjoint 2/1 split per
+three-spacecraft group. The current 21-spacecraft result did not beat SGP4 over
+the complete 108-minute horizon; see [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## Repository assets
 

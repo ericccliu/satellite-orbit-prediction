@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import numpy as np
 import pandas as pd
 import pytest
 import torch
@@ -11,7 +12,11 @@ from torch import nn
 from torch_geometric.data import Data
 
 from config import config
-from distill_generate import build_distillation_contract, write_distillation_artifact
+from distill_generate import (
+    _sgp4_state_arrays,
+    build_distillation_contract,
+    write_distillation_artifact,
+)
 from distilled_dataset import DistilledSotaDataset
 from train_student import _split_graph_data, build_student_checkpoint, evaluate
 
@@ -28,6 +33,25 @@ class _GraphBuilder:
 class _ZeroModel(nn.Module):
     def forward(self, data):
         return torch.zeros_like(data.y_teacher_labels)
+
+
+def test_distillation_history_uses_explicit_sgp4_baseline():
+    numerical = np.full((3, 3), 9.0, dtype=np.float32)
+    baseline = np.full((3, 3), 2.0, dtype=np.float32)
+    row = pd.Series(
+        {
+            "positions": numerical,
+            "velocities": numerical,
+            "sgp4_positions": baseline,
+            "sgp4_velocities": baseline,
+            "label_source": "hpop",
+        }
+    )
+
+    position, velocity = _sgp4_state_arrays(row, "sat")
+
+    np.testing.assert_array_equal(position, baseline)
+    np.testing.assert_array_equal(velocity, baseline)
 
 
 class _CheckpointModel(nn.Module):

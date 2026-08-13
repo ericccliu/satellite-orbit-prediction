@@ -108,6 +108,7 @@ class SatelliteDataset(Dataset):
         end_step: int = None,
         force_absolute: bool = False,
         inference_representation: Optional[str] = None,
+        input_mode: Optional[str] = None,
     ):
         """
         数据集初始化
@@ -210,6 +211,48 @@ class SatelliteDataset(Dataset):
                     self.label_contract_reason,
                 )
 
+        supported_input_modes = {'sgp4_absolute', 'residual_history', 'target_absolute'}
+        if input_mode is None:
+            if self.inference_representation is not None:
+                # Missing input metadata identifies a legacy checkpoint.  Keep
+                # its historic semantics so the service can reject unavailable
+                # observation residuals instead of silently changing the model.
+                input_mode = (
+                    'residual_history'
+                    if self.data_representation == 'residual'
+                    else 'target_absolute'
+                )
+            elif self.data_representation == 'residual':
+                input_mode = str(getattr(config, 'MODEL_INPUT_MODE', 'sgp4_absolute'))
+            else:
+                input_mode = 'target_absolute'
+        input_mode = str(input_mode).strip().lower()
+        if input_mode not in supported_input_modes:
+            raise ValueError(
+                f"Unsupported input_mode={input_mode!r}; expected one of "
+                f"{sorted(supported_input_modes)}"
+            )
+        if input_mode in {'sgp4_absolute', 'residual_history'} and not self.has_baseline:
+            raise ValueError(f"input_mode={input_mode!r} requires SGP4 baseline columns")
+        if input_mode == 'residual_history' and self.data_representation != 'residual':
+            raise ValueError("residual_history input requires a residual target representation")
+        self.input_mode = input_mode
+        self.task_mode = str(getattr(config, 'TASK_MODE', 'tle_only')).strip().lower()
+        if self.task_mode not in {'tle_only', 'tracking_assisted'}:
+            raise ValueError(
+                "TASK_MODE must be 'tle_only' or 'tracking_assisted', "
+                f"got {self.task_mode!r}"
+            )
+        if self.task_mode == 'tle_only' and self.input_mode == 'residual_history':
+            message = (
+                "input_mode=residual_history requires observed/numerical history and is not "
+                "deployable from TLE alone; use TASK_MODE='tracking_assisted'"
+            )
+            if self.inference_representation is None:
+                raise ValueError(message)
+            logger.warning(message)
+        self.graph_state_source = 'sgp4_absolute' if self.has_baseline else 'target_absolute'
+
         # [CRITICAL BUG FIX] 在初始化时锁定归一化状态和尺度，避免受全局config动态变化影响
         self.normalize_state = config.SCALE.NORMALIZE_STATE
         if self.normalize_state:
@@ -226,10 +269,18 @@ class SatelliteDataset(Dataset):
                 f"锁定的位置尺度: {self.position_scale:.2f} km, "
                 f"锁定的速度尺度: {self.velocity_scale:.2f} km/s"
             )
+            if self.input_mode == 'residual_history':
+                self.input_position_scale = config.SCALE.POS_RESIDUAL_STD
+                self.input_velocity_scale = config.SCALE.VEL_RESIDUAL_STD
+            else:
+                self.input_position_scale = config.SCALE.POS_LEO_MEAN
+                self.input_velocity_scale = config.SCALE.VEL_LEO_MEAN
         else:
             # 如果禁用归一化，尺度设置为1.0，操作无效化
             self.position_scale = 1.0
             self.velocity_scale = 1.0
+            self.input_position_scale = 1.0
+            self.input_velocity_scale = 1.0
             logger.info("数据归一化已禁用。")
         
         if self.satellites_df.empty:
@@ -265,9 +316,19 @@ class SatelliteDataset(Dataset):
             self.sgp4_baseline_states = self.sgp4_baseline_states[:available_steps]
             self._state_validity['sgp4_positions'] = self._state_validity['sgp4_positions'][:available_steps]
 
-        self.node_validity = self._state_validity['positions'].copy()
+        self.target_node_validity = self._state_validity['positions'].copy()
         if self.data_representation == 'residual' and self.has_baseline:
-            self.node_validity &= self._state_validity['sgp4_positions']
+            self.target_node_validity &= self._state_validity['sgp4_positions']
+        if self.input_mode == 'sgp4_absolute':
+            self.input_node_validity = self._state_validity['sgp4_positions'].copy()
+        elif self.input_mode == 'residual_history':
+            self.input_node_validity = (
+                self._state_validity['positions'] & self._state_validity['sgp4_positions']
+            )
+        else:
+            self.input_node_validity = self._state_validity['positions'].copy()
+        # Backward-compatible aggregate validity used by older callers.
+        self.node_validity = self.input_node_validity & self.target_node_validity
 
         # 截断后再次校验窗口长度，避免 __len__ 返回负值
         if self.total_steps < required_steps:
@@ -421,7 +482,7 @@ class SatelliteDataset(Dataset):
         for t in range(self.start_step, self.end_step):
             try:
                 local_t = t - self.start_step
-                valid_nodes = np.flatnonzero(self.node_validity[local_t])
+                valid_nodes = np.flatnonzero(self.input_node_validity[local_t])
                 if valid_nodes.size < 2:
                     edge_index = torch.zeros((2, 0), dtype=torch.long)
                     edge_attr = torch.zeros(
@@ -432,8 +493,12 @@ class SatelliteDataset(Dataset):
                     # invalid observation from aborting the entire dataset and
                     # avoids letting zero placeholders consume KNN neighbours.
                     valid_df = self.satellites_df.iloc[valid_nodes]
+                    graph_state_key = (
+                        'sgp4_positions' if self.graph_state_source == 'sgp4_absolute'
+                        else 'positions'
+                    )
                     edge_index, edge_attr = self.graph_builder.build_graph_edges(
-                        valid_df, t, 'positions'
+                        valid_df, t, graph_state_key
                     )
                     if edge_index.numel() > 0:
                         node_map = torch.as_tensor(
@@ -501,14 +566,32 @@ class SatelliteDataset(Dataset):
             )
 
         # [PERFORMANCE FIX] 使用高效的切片操作
-        input_features = self._get_features_from_precomputed(start_idx, input_end_idx, append_weather=True)
-        target_features = self._get_features_from_precomputed(input_end_idx, target_end_idx, append_weather=False)
+        input_features = self._get_features_from_precomputed(
+            start_idx,
+            input_end_idx,
+            append_weather=True,
+            feature_mode=self.input_mode,
+            position_scale=self.input_position_scale,
+            velocity_scale=self.input_velocity_scale,
+        )
+        target_features = self._get_features_from_precomputed(
+            input_end_idx,
+            target_end_idx,
+            append_weather=False,
+            feature_mode=(
+                'residual_history'
+                if self.data_representation == 'residual'
+                else 'target_absolute'
+            ),
+            position_scale=self.position_scale,
+            velocity_scale=self.velocity_scale,
+        )
 
         local_start = start_idx - self.start_step
         local_input_end = input_end_idx - self.start_step
         local_target_end = target_end_idx - self.start_step
-        input_node_mask = self.node_validity[local_start:local_input_end]
-        target_node_mask = self.node_validity[local_input_end:local_target_end]
+        input_node_mask = self.input_node_validity[local_start:local_input_end]
+        target_node_mask = self.target_node_validity[local_input_end:local_target_end]
         # The model currently accepts a per-node mask, so a node is usable
         # only when every state in the input and target windows is valid.
         node_mask = input_node_mask.all(axis=0) & target_node_mask.all(axis=0)
@@ -546,7 +629,15 @@ class SatelliteDataset(Dataset):
 
         return sample
     
-    def _get_features_from_precomputed(self, start: int, end: int, append_weather: bool = True) -> np.ndarray:
+    def _get_features_from_precomputed(
+        self,
+        start: int,
+        end: int,
+        append_weather: bool = True,
+        feature_mode: Optional[str] = None,
+        position_scale: Optional[float] = None,
+        velocity_scale: Optional[float] = None,
+    ) -> np.ndarray:
         """从预计算的张量中高效提取特征"""
         # 将全局时间索引映射到本地预计算数组索引（states 以 self.start_step 为原点）
         local_start = start - self.start_step
@@ -560,13 +651,19 @@ class SatelliteDataset(Dataset):
             # 返回空的占位，以便后续过滤该样本
             return np.zeros((0, self.states.shape[1], self.states.shape[2]), dtype=self.states.dtype)
 
-        features = self.states[local_start:local_end].copy()  # 必须复制，因为我们可能会修改
+        feature_mode = feature_mode or (
+            'residual_history' if self.data_representation == 'residual' else 'target_absolute'
+        )
+        if feature_mode == 'sgp4_absolute':
+            features = self.sgp4_baseline_states[local_start:local_end].copy()
+        else:
+            features = self.states[local_start:local_end].copy()  # 必须复制，因为我们可能会修改
         
         # 🔍 诊断：检查是否超出范围
         if end > self.end_step:
             logger.warning(f"⚠️ 索引超出范围: start={start}, end={end}, end_step={self.end_step}")
         
-        if self.data_representation == 'residual' and self.has_baseline and features.shape[0] > 0:
+        if feature_mode == 'residual_history' and self.has_baseline and features.shape[0] > 0:
             baseline = self.sgp4_baseline_states[local_start:local_end]
             if baseline.shape[0] == features.shape[0]:
                 features = features - baseline
@@ -580,8 +677,8 @@ class SatelliteDataset(Dataset):
         # them from contributing to graph messages, predictions, or loss.
 
         if self.normalize_state:
-            features[..., :3] /= self.position_scale
-            features[..., 3:] /= self.velocity_scale
+            features[..., :3] /= float(position_scale or self.position_scale)
+            features[..., 3:] /= float(velocity_scale or self.velocity_scale)
 
         if append_weather and features.shape[0] > 0:
             features = self._append_space_weather(features, start, end)

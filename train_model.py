@@ -73,6 +73,7 @@ _CACHE_CONFIG_FIELDS = (
     "HPOP_ATOL",
     "TOTAL_HOURS",
     "TIME_STEP_HOURS",
+    "PROPAGATION_START_UTC",
     "ENABLE_DATA_CLEANING",
     "CLEAN_VELOCITY_RANGE_KM_S",
     "CLEAN_ECC_MAX",
@@ -654,19 +655,38 @@ def _write_feather_cache(df: pd.DataFrame, manifest: dict) -> None:
         logger.warning("Feather缓存保存失败: %s", exc)
 
 
+def write_processed_json(df: pd.DataFrame, output_path: Path) -> str:
+    """Atomically persist one processed dataset and return its SHA256."""
+    if df is None or df.empty:
+        raise ValueError("Cannot persist an empty processed dataset")
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if "satellite_id" in df.columns:
+        export_df = df.copy()
+    else:
+        export_df = df.reset_index().rename(columns={"index": "satellite_id"})
+    for column in ARRAY_COLUMNS:
+        if column in export_df.columns:
+            export_df[column] = export_df[column].apply(_serialise_array)
+    if "timestamps" in export_df.columns:
+        export_df["timestamps"] = export_df["timestamps"].apply(_normalise_timestamps)
+    temporary_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    export_df.to_json(
+        temporary_path,
+        orient="records",
+        indent=2,
+        force_ascii=False,
+    )
+    os.replace(temporary_path, output_path)
+    return _file_sha256(output_path)
+
+
 def _write_json_cache(df: pd.DataFrame) -> None:
     """Persist processed satellite data as JSON for test fixtures/legacy tooling."""
 
     try:
-        os.makedirs("data", exist_ok=True)
-        export_df = df.reset_index().rename(columns={"index": "satellite_id"})
-        for column in ARRAY_COLUMNS:
-            if column in export_df.columns:
-                export_df[column] = export_df[column].apply(_serialise_array)
-        if "timestamps" in export_df.columns:
-            export_df["timestamps"] = export_df["timestamps"].apply(_normalise_timestamps)
-        export_df.to_json(JSON_CACHE_PATH, orient="records", indent=2, force_ascii=False)
-        logger.info("\u2713 已保存JSON缓存")
+        digest = write_processed_json(df, JSON_CACHE_PATH)
+        logger.info("\u2713 已保存JSON缓存 (sha256=%s)", digest)
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("JSON缓存保存失败: %s", exc)
 
@@ -1001,6 +1021,17 @@ def create_datasets(satellites_df, graph_builder, force_absolute: bool = False):
     use_strata = getattr(config, 'STRATIFIED_SPLIT', True) and all(col in satellites_df.columns for col in ('plane_id', 'alt_bin', 'inc_bin'))
     val_ratio = float(getattr(config, 'STRATA_VAL_RATIO', 0.2))
     split_seed = _training_seed()
+    residual_scale_fitted = False
+    split_group_column = getattr(config, 'SPLIT_GROUP_COLUMN', None)
+    if split_group_column is not None:
+        split_group_column = str(split_group_column).strip() or None
+
+    def _fit_residual_scales_once(training_frame):
+        nonlocal residual_scale_fitted
+        if residual_scale_fitted or force_absolute or not bool(config.RESIDUAL_LEARNING):
+            return
+        _log_residual_diagnostics(training_frame)
+        residual_scale_fitted = True
 
     def _ensure_stratum(df):
         if df is None or len(df) == 0:
@@ -1032,7 +1063,36 @@ def create_datasets(satellites_df, graph_builder, force_absolute: bool = False):
         return capped
 
     # 1) 特殊划分模式：壳层留出（shell_holdout）
-    if split_mode == 'shell_holdout' and all(col in satellites_df.columns for col in ('alt_bin','inc_bin')):
+    explicit_group_split = False
+    if split_group_column is not None:
+        if split_group_column not in satellites_df.columns:
+            raise ValueError(
+                f"SPLIT_GROUP_COLUMN={split_group_column!r} is absent from the "
+                "processed satellite data"
+            )
+        if satellites_df[split_group_column].isna().any():
+            raise ValueError(
+                f"SPLIT_GROUP_COLUMN={split_group_column!r} contains missing values"
+            )
+        train_satellites, val_satellites = _split_satellites_by_strata(
+            satellites_df,
+            stratum_columns=(split_group_column,),
+            val_ratio=val_ratio,
+            seed=split_seed,
+        )
+        explicit_group_split = True
+        logger.info(
+            "Categorical satellite split by %s complete: train=%s, val=%s",
+            split_group_column,
+            len(train_satellites),
+            len(val_satellites),
+        )
+
+    if (
+        not explicit_group_split
+        and split_mode == 'shell_holdout'
+        and all(col in satellites_df.columns for col in ('alt_bin','inc_bin'))
+    ):
         logger.info("使用 SPLIT_MODE=shell_holdout：根据 alt_bin/inc_bin 留出验证集")
         hold_alt = set(getattr(config, 'HOLDOUT_ALT_BINS', []) or [])
         hold_inc = set(getattr(config, 'HOLDOUT_INC_BINS', []) or [])
@@ -1046,7 +1106,9 @@ def create_datasets(satellites_df, graph_builder, force_absolute: bool = False):
             logger.info(f"壳层留出划分完成：train={len(train_satellites)}, val={len(val_satellites)}")
 
     # 2) 分层划分
-    if (
+    if explicit_group_split:
+        pass
+    elif (
         split_mode == 'stratified_shell'
         and 'shell_id' in satellites_df.columns
         and not bool(getattr(config, 'SATELLITE_LEVEL_ISOLATION', True))
@@ -1205,6 +1267,7 @@ def create_datasets(satellites_df, graph_builder, force_absolute: bool = False):
             cut = min(cut, len(capped_df) - 1)
             train_sat_fallback = capped_df.iloc[:cut]
             val_sat_fallback = capped_df.iloc[cut:]
+            _fit_residual_scales_once(train_sat_fallback)
             train_dataset = SatelliteDataset(
                 satellites_df=train_sat_fallback,
                 graph_builder=graph_builder,
@@ -1229,6 +1292,18 @@ def create_datasets(satellites_df, graph_builder, force_absolute: bool = False):
         else:
             split_idx = int(0.8 * total_steps)
             split_idx = max(min_window, min(split_idx, total_steps - min_window))
+
+            scale_frame = capped_df.copy()
+            for column in (
+                'positions', 'velocities', 'sgp4_positions', 'sgp4_velocities',
+                'hpop_positions', 'hpop_velocities', 'numerical_positions',
+                'numerical_velocities',
+            ):
+                if column in scale_frame.columns:
+                    scale_frame[column] = scale_frame[column].apply(
+                        lambda values: values[:split_idx]
+                    )
+            _fit_residual_scales_once(scale_frame)
 
             # 创建训练和验证数据集，使用时间分割参数
             train_dataset = SatelliteDataset(
@@ -1270,6 +1345,7 @@ def create_datasets(satellites_df, graph_builder, force_absolute: bool = False):
         # 对验证集应用每层上限（总数不上限，除非显式提供 MAX_NODES_VAL）
         max_val_total = int(getattr(config, 'MAX_NODES_VAL', 0) or 0)
         val_satellites = _cap_by_stratum(val_satellites, max_total=max_val_total, max_per_stratum=max_per)
+        _fit_residual_scales_once(train_satellites)
         # 创建训练和验证数据集
         train_dataset = SatelliteDataset(
             satellites_df=train_satellites,
@@ -1359,6 +1435,8 @@ def setup_training_environment():
     # Keep Python, NumPy, PyTorch, worker processes, and CUDA on the same
     # reproducible seed. PYTHONHASHSEED also carries into spawned workers.
     os.environ['PYTHONHASHSEED'] = str(seed)
+    if deterministic:
+        os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -1387,6 +1465,20 @@ def setup_training_environment():
         torch.set_float32_matmul_precision(precision)
 
     if torch.cuda.is_available():
+        accelerated_sdp = bool(
+            not deterministic and getattr(config, 'USE_FLASH_ATTENTION', True)
+        )
+        if hasattr(torch.backends.cuda, 'enable_flash_sdp'):
+            torch.backends.cuda.enable_flash_sdp(accelerated_sdp)
+        if hasattr(torch.backends.cuda, 'enable_mem_efficient_sdp'):
+            torch.backends.cuda.enable_mem_efficient_sdp(accelerated_sdp)
+        if hasattr(torch.backends.cuda, 'enable_math_sdp'):
+            torch.backends.cuda.enable_math_sdp(True)
+        if deterministic:
+            logger.info(
+                "Deterministic CUDA attention enabled: flash_sdp=False, "
+                "mem_efficient_sdp=False, math_sdp=True"
+            )
         try:
             gpu_name = torch.cuda.get_device_name(0)
             cc_major, cc_minor = torch.cuda.get_device_capability(0)
@@ -1436,7 +1528,48 @@ async def main():
     parser.add_argument("--max-sats", type=int, default=None, help="限制每个组获取的最大卫星数（用于快速测试或避免超时）")
     parser.add_argument("--eval-only", action="store_true", help="仅评估已训练的最佳模型，不进行训练")
     parser.add_argument("--max-epochs", type=int, default=None, help="覆盖 config.MAX_EPOCHS 配置")
+    parser.add_argument("--total-hours", type=float, default=None, help="覆盖传播总时长（小时），用于受控小实验")
+    parser.add_argument("--time-step-hours", type=float, default=None, help="覆盖采样步长（小时）")
+    parser.add_argument(
+        "--start-time-utc",
+        type=str,
+        default=None,
+        help="固定传播起点（带 UTC 偏移的 ISO-8601，例如 2026-08-09T02:15:00Z）",
+    )
+    parser.add_argument("--seq-len", type=int, default=None, help="覆盖输入序列长度")
+    parser.add_argument("--pred-len", type=int, default=None, help="覆盖固定预测长度")
+    parser.add_argument(
+        "--full-horizon-only",
+        action="store_true",
+        help="Discard tail windows shorter than PRED_LEN so every training target has one horizon.",
+    )
+    parser.add_argument(
+        "--split-group-column",
+        type=str,
+        default=None,
+        help=(
+            "Use a processed categorical column as the primary satellite split stratum; "
+            "multi-constellation benchmarks use constellation_id."
+        ),
+    )
+    parser.add_argument(
+        "--output-model",
+        type=str,
+        default=None,
+        help="最佳检查点输出路径；同时在同目录写入 *_final 检查点",
+    )
     parser.add_argument("--data-file", type=str, default=None, help="直接使用已处理的数据文件（跳过 TLE 获取和预处理）")
+    parser.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="Generate/validate processed data, write --processed-output, and stop before training.",
+    )
+    parser.add_argument(
+        "--processed-output",
+        type=str,
+        default=None,
+        help="Exact JSON output used with --prepare-only so every model reloads one frozen file.",
+    )
     parser.add_argument("--no-hpop", action="store_true", help="禁用 HPOP 高精度传播，使用绝对模式")
     parser.add_argument(
         "--hpop-backend",
@@ -1475,6 +1608,37 @@ async def main():
     
     try:
         setup_training_environment()
+
+        positive_overrides = (
+            ('TOTAL_HOURS', args.total_hours),
+            ('TIME_STEP_HOURS', args.time_step_hours),
+            ('SEQ_LEN', args.seq_len),
+            ('PRED_LEN', args.pred_len),
+        )
+        for field, value in positive_overrides:
+            if value is None:
+                continue
+            if isinstance(value, bool) or float(value) <= 0:
+                raise ValueError(f"--{field.lower().replace('_', '-')} must be positive")
+            resolved = int(value) if field in {'SEQ_LEN', 'PRED_LEN'} else float(value)
+            logger.info("覆盖 %s: %s -> %s", field, getattr(config, field), resolved)
+            setattr(config, field, resolved)
+
+        if args.full_horizon_only:
+            config.ALLOW_PARTIAL_HORIZON = False
+            logger.info("Full-horizon-only training enabled; partial tail windows are discarded")
+        if args.split_group_column is not None:
+            split_group_column = args.split_group_column.strip()
+            if not split_group_column:
+                raise ValueError("--split-group-column must not be empty")
+            config.SPLIT_GROUP_COLUMN = split_group_column
+            logger.info("Primary split group column: %s", split_group_column)
+        if args.start_time_utc is not None:
+            from data_preprocessing import parse_propagation_start_utc
+
+            fixed_start = parse_propagation_start_utc(args.start_time_utc)
+            config.PROPAGATION_START_UTC = fixed_start.isoformat().replace('+00:00', 'Z')
+            logger.info("Fixed propagation start configured: %s", config.PROPAGATION_START_UTC)
 
         # 禁用 HPOP 时切换为绝对模式
         if args.no_hpop:
@@ -1519,9 +1683,20 @@ async def main():
         # 根据数据自动决定模式
         resolved_residual = _resolve_residual_mode(satellites_df)
         config.RESIDUAL_LEARNING = resolved_residual
-        if resolved_residual:
-            _log_residual_diagnostics(satellites_df)
-        
+        if args.prepare_only:
+            if not args.processed_output:
+                raise ValueError("--prepare-only requires --processed-output")
+            output_path = Path(args.processed_output)
+            digest = write_processed_json(satellites_df, output_path)
+            logger.info(
+                "Prepared dataset frozen at %s (rows=%s, sha256=%s); training skipped",
+                output_path,
+                len(satellites_df),
+                digest,
+            )
+            return
+        if args.processed_output:
+            raise ValueError("--processed-output is only valid with --prepare-only")
         if args.eval_only:
             logger.info("进入仅评估模式...")
             # 在评估模式下，我们仍然需要数据集来确定节点数和图结构
@@ -1603,7 +1778,16 @@ async def main():
             val_loader=val_loader,
             device=torch.device("cuda" if torch.cuda.is_available() else "cpu"),
             max_epochs=args.max_epochs or config.MAX_EPOCHS,
-            patience=config.PATIENCE
+            patience=config.PATIENCE,
+            checkpoint_path=args.output_model,
+            final_checkpoint_path=(
+                str(
+                    Path(args.output_model).with_name(
+                        f"{Path(args.output_model).stem}_final{Path(args.output_model).suffix or '.pth'}"
+                    )
+                )
+                if args.output_model else None
+            ),
         )
         
         # 开始训练

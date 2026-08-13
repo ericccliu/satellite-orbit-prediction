@@ -10,9 +10,18 @@ from predict_constellation import ConstellationPredictor
 
 
 class _FakeService:
-    def __init__(self, *, pred_len: int = 4, seq_len: int = 2, predictions=None, error=None):
+    def __init__(
+        self,
+        *,
+        pred_len: int = 4,
+        seq_len: int = 2,
+        time_step_hours: float = 0.1,
+        predictions=None,
+        error=None,
+    ):
         self._model_pred_len = pred_len
         self._model_seq_len = seq_len
+        self._data_contract = {'time_step_hours': time_step_hours}
         self.predictions = predictions or {}
         self.error = error
         self.calls = []
@@ -53,6 +62,12 @@ def test_default_horizon_comes_from_loaded_checkpoint_not_config():
 
     assert result['SAT-1'].shape == (4, 6)
     assert service.calls == [(('SAT-1',), 4)]
+
+
+def test_time_step_comes_from_loaded_checkpoint_contract():
+    predictor = _predictor(_FakeService(time_step_hours=0.25))
+
+    assert predictor._checkpoint_time_step_hours() == pytest.approx(0.25)
 
 
 def test_horizon_larger_than_checkpoint_is_rejected_before_service_call():

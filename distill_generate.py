@@ -23,7 +23,7 @@ from graph_construction import SatelliteGraphBuilder
 from prediction_service import SatellitePredictionService
 
 
-DISTILLATION_CONTRACT_VERSION = 1
+DISTILLATION_CONTRACT_VERSION = 2
 STATE_COLUMNS = ("x", "y", "z", "vx", "vy", "vz")
 
 
@@ -53,6 +53,14 @@ def build_distillation_contract(
         # state_representation below describes the already-restored labels.
         "teacher_checkpoint_representation": teacher_checkpoint_representation,
         "history_source": "sgp4_absolute",
+        "input_history_source": "sgp4",
+        "target_source": label_source,
+        "baseline_source": "sgp4",
+        "graph_state_source": "sgp4_absolute",
+        "forecast_origin_definition": "last_history_timestamp_utc",
+        "future_covariate_source": (
+            "space_weather_timeline" if config.INCLUDE_SPACE_WEATHER_FEATURES else "none"
+        ),
         "state_representation": "absolute",
         "state_units": {"position": "km", "velocity": "km/s"},
         "normalization": {
@@ -143,6 +151,35 @@ def _load_satellites(groups=None, tle_file: str | None = None):
     return satellites_df
 
 
+def _sgp4_state_arrays(row: pd.Series, satellite_id) -> tuple[np.ndarray, np.ndarray]:
+    """Return finite SGP4 states without relabelling numerical truth as history."""
+    if {"sgp4_positions", "sgp4_velocities"}.issubset(set(row.index)):
+        position_key, velocity_key = "sgp4_positions", "sgp4_velocities"
+    else:
+        source = str(row.get("label_source", "")).strip().lower()
+        if source != "sgp4_absolute":
+            raise ValueError(
+                f"Satellite {satellite_id!r} has no explicit SGP4 baseline columns; "
+                "refusing to use numerical/unknown positions as SGP4 history"
+            )
+        position_key, velocity_key = "positions", "velocities"
+
+    positions = np.asarray(row[position_key], dtype=np.float32)
+    velocities = np.asarray(row[velocity_key], dtype=np.float32)
+    if (
+        positions.ndim != 2
+        or positions.shape[1:] != (3,)
+        or velocities.shape != positions.shape
+        or not np.isfinite(positions).all()
+        or not np.isfinite(velocities).all()
+    ):
+        raise ValueError(
+            f"Satellite {satellite_id!r} has invalid SGP4 state arrays: "
+            f"positions={positions.shape}, velocities={velocities.shape}"
+        )
+    return positions, velocities
+
+
 def _predict_absolute_for_all(
     sat_df: pd.DataFrame,
     service: SatellitePredictionService,
@@ -173,8 +210,7 @@ def _predict_absolute_for_all(
 
         for satellite_id in batch_ids:
             row = sat_df.loc[satellite_id]
-            positions = np.asarray(row["positions"], dtype=np.float32)
-            velocities = np.asarray(row["velocities"], dtype=np.float32)
+            positions, velocities = _sgp4_state_arrays(row, satellite_id)
             if len(positions) < seq_len or len(velocities) < seq_len:
                 logger.warning(
                     "Satellite %s has fewer than seq_len=%d history states; skipping",
@@ -224,8 +260,7 @@ def _extract_sgp4_teacher_sequences(sat_df: pd.DataFrame, horizon: int) -> pd.Da
     rows: list[pd.DataFrame] = []
 
     for satellite_id, row in sat_df.iterrows():
-        positions = np.asarray(row["positions"], dtype=np.float32)
-        velocities = np.asarray(row["velocities"], dtype=np.float32)
+        positions, velocities = _sgp4_state_arrays(row, satellite_id)
         if len(positions) < seq_len + horizon or len(velocities) < seq_len + horizon:
             logger.warning(
                 "Satellite %s has insufficient SGP4 sequence length for %d + %d steps",
