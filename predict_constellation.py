@@ -18,6 +18,7 @@ import json
 from tqdm import tqdm
 import time
 import asyncio
+import torch
 
 from config import config, logger
 from prediction_service import SatellitePredictionService
@@ -73,7 +74,9 @@ class ConstellationPredictor:
     def load_constellation_data(
         self,
         groups: List[str],
-        max_satellites: Optional[int] = None
+        max_satellites: Optional[int] = None,
+        tle_file: Optional[str] = None,
+        total_hours: Optional[float] = None,
     ) -> pd.DataFrame:
         """
         加载星座TLE数据并转换为ECI序列
@@ -85,31 +88,66 @@ class ConstellationPredictor:
         Returns:
             包含ECI轨道数据的DataFrame
         """
-        logger.info(f"🛰️  开始获取星座数据: {groups}")
+        logger.info(
+            "🛰️  开始加载星座数据: %s",
+            f"local TLE {tle_file}" if tle_file else groups,
+        )
         
         # 同步获取TLE数据
-        client = CelestrakClient()
         tle_dict_all = {}
-        
-        for group in groups:
-            try:
-                # 使用同步方式获取TLE
-                logger.info(f"获取 {group} 组 TLE 数据 (超时: {CelestrakClient.TIMEOUT_CONFIG.get(group, 30)}s, 限制: {max_satellites or '无'})")
-                tle_str = asyncio.run(client.fetch_tle_by_group(group, max_satellites=max_satellites))
-                if tle_str:
-                    tle_dict = TLEParser.parse_tle_string(tle_str)
-                    tle_dict_all.update(tle_dict)
-                    logger.info(f"✅ {group}: 获取 {len(tle_dict)} 颗卫星")
-                else:
-                    logger.warning(f"⚠️  {group}: 未获取到数据")
-            except Exception as e:
-                logger.error(f"❌ {group}: 获取失败 - {e}")
+        if tle_file:
+            tle_path = Path(tle_file)
+            if not tle_path.is_file():
+                raise FileNotFoundError(f"本地 TLE 文件不存在: {tle_path}")
+            tle_dict_all.update(TLEParser.parse_tle_string(tle_path.read_text(encoding='utf-8')))
+        else:
+            client = CelestrakClient()
+            for group in groups:
+                try:
+                    logger.info(f"获取 {group} 组 TLE 数据 (超时: {CelestrakClient.TIMEOUT_CONFIG.get(group, 30)}s, 限制: {max_satellites or '无'})")
+                    tle_str = asyncio.run(client.fetch_tle_by_group(group, max_satellites=max_satellites))
+                    if tle_str:
+                        tle_dict = TLEParser.parse_tle_string(tle_str)
+                        tle_dict_all.update(tle_dict)
+                        logger.info(f"✅ {group}: 获取 {len(tle_dict)} 颗卫星")
+                    else:
+                        logger.warning(f"⚠️  {group}: 未获取到数据")
+                except Exception as e:
+                    logger.error(f"❌ {group}: 获取失败 - {e}")
         
         if not tle_dict_all:
             raise RuntimeError("未能获取任何卫星数据")
         
-        logger.info(f"📊 总计获取 {len(tle_dict_all)} 颗卫星，正在转换为ECI轨道序列...")
-        satellites_df = DataPreprocessor.tle_to_eci_sequence(tle_dict_all)
+        checkpoint_path = Path(self.model_paths[0])
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(f"模型检查点不存在: {checkpoint_path}")
+        checkpoint_state = torch.load(checkpoint_path, map_location='cpu')
+        data_contract = SatellitePredictionService._extract_data_contract(checkpoint_state) or {}
+        step_hours = float(data_contract.get('time_step_hours', config.TIME_STEP_HOURS))
+        seq_len = int(data_contract.get('seq_len', config.SEQ_LEN))
+        pred_len = int(data_contract.get('pred_len', config.PRED_LEN))
+        required_hours = (seq_len + pred_len + 1) * step_hours
+        if total_hours is not None and float(total_hours) < required_hours:
+            raise ValueError(
+                f"--total-hours={total_hours} is shorter than the checkpoint window "
+                f"requirement {required_hours:.6g} h"
+            )
+
+        original_use_hpop = bool(config.USE_HPOP_LABELS)
+        original_step = float(config.TIME_STEP_HOURS)
+        original_total = float(config.TOTAL_HOURS)
+        try:
+            # Online forecasting has no future numerical truth. Build only the
+            # SGP4 states allowed by the checkpoint's causal input contract.
+            config.USE_HPOP_LABELS = False
+            config.TIME_STEP_HOURS = step_hours
+            config.TOTAL_HOURS = float(total_hours) if total_hours is not None else required_hours
+            logger.info(f"📊 总计加载 {len(tle_dict_all)} 颗卫星，正在生成 SGP4 输入序列...")
+            satellites_df = DataPreprocessor.tle_to_eci_sequence(tle_dict_all)
+        finally:
+            config.USE_HPOP_LABELS = original_use_hpop
+            config.TIME_STEP_HOURS = original_step
+            config.TOTAL_HOURS = original_total
         if satellites_df is None or satellites_df.empty:
             raise RuntimeError("TLE 数据未生成任何可预测卫星；拒绝加载空星座")
         logger.info(f"✅ ECI轨道序列生成完成: {len(satellites_df)} 颗卫星")
@@ -148,6 +186,21 @@ class ConstellationPredictor:
         ):
             raise RuntimeError("已加载 checkpoint 未声明有效的固定 seq_len")
         return sequence_length
+
+    def _checkpoint_time_step_hours(self) -> float:
+        """Return the loaded checkpoint cadence, falling back only for legacy checkpoints."""
+        if self.service is None:
+            raise RuntimeError("请先调用 load_constellation_data 加载数据和 checkpoint")
+        data_contract = getattr(self.service, '_data_contract', None)
+        raw_step = (
+            data_contract.get('time_step_hours')
+            if isinstance(data_contract, dict)
+            else None
+        )
+        step_hours = float(config.TIME_STEP_HOURS if raw_step is None else raw_step)
+        if not np.isfinite(step_hours) or step_hours <= 0:
+            raise RuntimeError("已加载 checkpoint 未声明有效的 time_step_hours")
+        return step_hours
 
     def _resolve_prediction_horizon(self, prediction_horizon: Optional[int]) -> int:
         """Validate a CLI request against the loaded checkpoint contract."""
@@ -202,7 +255,9 @@ class ConstellationPredictor:
         prediction_horizon: int = None,
         max_satellites: Optional[int] = None,
         output_file: Optional[str] = None,
-        output_format: str = 'parquet'
+        output_format: str = 'parquet',
+        tle_file: Optional[str] = None,
+        total_hours: Optional[float] = None,
     ) -> pd.DataFrame:
         """
         预测整个星座的轨道
@@ -224,13 +279,26 @@ class ConstellationPredictor:
         
         # 加载数据
         start_time = time.time()
-        satellites_df = self.load_constellation_data(groups, max_satellites)
+        load_options = {}
+        if tle_file is not None:
+            load_options['tle_file'] = tle_file
+        if total_hours is not None:
+            load_options['total_hours'] = total_hours
+        satellites_df = self.load_constellation_data(
+            groups, max_satellites, **load_options
+        )
         if satellites_df is None or satellites_df.empty:
             raise RuntimeError("星座数据为空；拒绝执行预测或写入空结果文件")
         prediction_horizon = self._resolve_prediction_horizon(prediction_horizon)
+        time_step_hours = self._checkpoint_time_step_hours()
         load_time = time.time() - start_time
         logger.info(f"⏱️  数据加载耗时: {load_time:.2f} 秒")
-        logger.info(f"   预测步长: {prediction_horizon} 步 ({prediction_horizon * config.TIME_STEP_HOURS:.1f} 小时)")
+        logger.info(
+            "   预测步长: %d 步 (%.3f 小时，checkpoint 步长 %.6g 小时)",
+            prediction_horizon,
+            prediction_horizon * time_step_hours,
+            time_step_hours,
+        )
         
         # 分批预测
         satellite_ids = list(satellites_df.index)
@@ -305,7 +373,7 @@ class ConstellationPredictor:
             'rms_3d_position_km', 'rms_3d_velocity_km_s',
             # Retain the previous names for readers of older result files.
             'position_rmse_km', 'velocity_rmse_km_s',
-            'prediction_steps', 'model_type'
+            'prediction_steps', 'model_type', 'reference_source'
         ]
         records = []
         start_idx = self._checkpoint_sequence_length()
@@ -335,9 +403,11 @@ class ConstellationPredictor:
                 position_rms = np.nan
                 velocity_rms = np.nan
                 pred_timestamps = None
+                reference_source = None
 
                 if sat_id in satellites_df.index:
                     satellite_data = satellites_df.loc[sat_id]
+                    reference_source = str(satellite_data.get('label_source', 'unknown'))
                     actual_pos = np.asarray(satellite_data['positions'], dtype=np.float32)
                     if actual_pos.ndim != 2 or actual_pos.shape[1] != 3:
                         raise ValueError(f"真实位置应为 [T, 3]，实际为 {actual_pos.shape}")
@@ -387,6 +457,7 @@ class ConstellationPredictor:
                     'velocity_rmse_km_s': velocity_rms,
                     'prediction_steps': prediction_horizon,
                     'model_type': self.model_type,
+                    'reference_source': reference_source,
                 })
             except Exception as e:
                 logger.warning(f"⚠️  构建 {sat_id} 结果时出错: {e}")
@@ -454,6 +525,9 @@ class ConstellationPredictor:
         position_values = pd.to_numeric(results[position_metric], errors='coerce').to_numpy(dtype=float)
         position_values = position_values[np.isfinite(position_values)]
         logger.info(f"  总卫星数: {total_sats}")
+        if 'reference_source' in results.columns:
+            sources = sorted(set(results['reference_source'].dropna().astype(str)))
+            logger.info("  误差参考源: %s", ', '.join(sources) if sources else 'unknown')
         logger.info(
             f"  可评估预测: {len(position_values)} ({len(position_values)/total_sats*100:.1f}%)"
             if total_sats > 0 else "  可评估预测: 0"
@@ -465,7 +539,7 @@ class ConstellationPredictor:
             # Each output row has the same checked horizon, so this is the same
             # sqrt(global SSE / valid 3-D state-vector count) definition as training.
             global_position_rms = float(np.sqrt(np.mean(np.square(position_values))))
-            logger.info(f"\n  位置预测精度 ({position_metric}):")
+            logger.info(f"\n  位置 RMS（相对上述参考，{position_metric}）:")
             logger.info(f"    全局 RMS 3D: {global_position_rms:.3f} km")
             logger.info(f"    中位数 RMS 3D: {np.median(position_values):.3f} km")
             logger.info(f"    最小 RMS 3D: {np.min(position_values):.3f} km")
@@ -476,7 +550,7 @@ class ConstellationPredictor:
                 velocity_values = velocity_values[np.isfinite(velocity_values)]
                 if len(velocity_values) > 0:
                     global_velocity_rms = float(np.sqrt(np.mean(np.square(velocity_values))))
-                    logger.info(f"\n  速度预测精度 ({velocity_metric}):")
+                    logger.info(f"\n  速度 RMS（相对上述参考，{velocity_metric}）:")
                     logger.info(f"    全局 RMS 3D: {global_velocity_rms:.6f} km/s")
                     logger.info(f"    中位数 RMS 3D: {np.median(velocity_values):.6f} km/s")
         else:
@@ -508,9 +582,11 @@ def main():
     parser.add_argument(
         '--groups',
         nargs='+',
-        required=True,
+        default=['starlink'],
         help='Celestrak 星座组列表 (如 starlink oneweb)'
     )
+    parser.add_argument('--tle-file', help='本地 TLE 文件；提供后不访问网络')
+    parser.add_argument('--total-hours', type=float, default=None, help='生成输入/基线序列的总时长（小时）')
     
     parser.add_argument(
         '--model',
@@ -581,7 +657,9 @@ def main():
         prediction_horizon=args.horizon,
         max_satellites=args.max_sats,
         output_file=args.output,
-        output_format=args.format
+        output_format=args.format,
+        tle_file=args.tle_file,
+        total_hours=args.total_hours,
     )
     
     logger.info(f"\n✅ 星座预测完成！共 {len(results)} 颗卫星")

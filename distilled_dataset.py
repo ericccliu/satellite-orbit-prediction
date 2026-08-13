@@ -16,7 +16,7 @@ from config import config, logger
 from graph_construction import SatelliteGraphBuilder
 
 
-DISTILLATION_CONTRACT_VERSION = 1
+DISTILLATION_CONTRACT_VERSION = 2
 STATE_COLUMNS = ("x", "y", "z", "vx", "vy", "vz")
 LEGACY_CONTRACT_CHOICES = ("absolute", "normalized", "residual")
 
@@ -221,7 +221,7 @@ class DistilledSotaDataset:
         if missing:
             raise ValueError(f"Distillation contract is missing fields: {sorted(missing)}")
         version = contract["contract_version"]
-        if version not in {0, DISTILLATION_CONTRACT_VERSION}:
+        if version not in {0, 1, DISTILLATION_CONTRACT_VERSION}:
             raise ValueError(f"Unsupported distillation contract version: {version!r}")
         if contract["state_representation"] not in {"absolute", "normalized"}:
             raise ValueError("Distillation contract state_representation must be 'absolute' or 'normalized'")

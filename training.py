@@ -14,7 +14,7 @@ import json, tempfile
 import math
 
 
-CHECKPOINT_VERSION = 2
+CHECKPOINT_VERSION = 3
 POSITION_METRIC_NAME = "rms_3d_position_km"
 
 try:
@@ -101,6 +101,8 @@ class SatelliteTrainer:
         self.epoch = 0
         self.patience_counter = 0
         self.full_pred_len = getattr(self.model, "pred_len", config.PRED_LEN)
+        self.checkpoint_path = kwargs.get('checkpoint_path')
+        self.final_checkpoint_path = kwargs.get('final_checkpoint_path')
 
         # Cache frequently used loss weights.
         self._loss_weights = {
@@ -745,7 +747,7 @@ class SatelliteTrainer:
                     logger.info("Epoch %03d | Short RMSE | %s", epoch, " | ".join(short_parts))
                 if "baseline_rmse" in metrics and "delta_vs_baseline" in metrics:
                     logger.info(
-                        "Epoch %03d | Baseline RMSE: %.4f km | Δ(model-baseline): %+,.4f km",
+                        "Epoch %03d | Baseline RMSE: %.4f km | Δ(model-baseline): %+.4f km",
                         epoch,
                         metrics["baseline_rmse"],
                         metrics["delta_vs_baseline"],
@@ -758,7 +760,7 @@ class SatelliteTrainer:
                 self.best_rmse = val_rmse_real
                 self.patience_counter = 0
                 logger.info("new best RMSE: %.4f -> %.4f km", old_best, val_rmse_real)
-                self._save_checkpoint()
+                self._save_checkpoint(path=self.checkpoint_path)
             else:
                 self.patience_counter += 1
                 if self.patience_counter >= self.patience:
@@ -766,7 +768,10 @@ class SatelliteTrainer:
                     break
 
         if last_epoch == self.max_epochs - 1:
-            final_path = f"models/final_model_epoch{last_epoch}.pth"
+            final_path = (
+                self.final_checkpoint_path
+                or f"models/final_model_epoch{last_epoch}.pth"
+            )
             self._save_checkpoint(path=final_path)
 
         logger.info("training completed, best RMSE: %.4f km", self.best_rmse)
@@ -855,6 +860,20 @@ class SatelliteTrainer:
         time_scale = label_provenance.get('time_scale') or str(
             getattr(config, 'TIME_SCALE', 'UTC')
         )
+        dataset = self._training_dataset()
+        input_mode = str(
+            getattr(dataset, 'input_mode', getattr(config, 'MODEL_INPUT_MODE', 'sgp4_absolute'))
+        )
+        task_mode = str(getattr(dataset, 'task_mode', getattr(config, 'TASK_MODE', 'tle_only')))
+        graph_state_source = str(
+            getattr(dataset, 'graph_state_source', 'sgp4_absolute')
+        )
+        input_position_scale = float(
+            getattr(dataset, 'input_position_scale', config.SCALE.POS_LEO_MEAN)
+        )
+        input_velocity_scale = float(
+            getattr(dataset, 'input_velocity_scale', config.SCALE.VEL_LEO_MEAN)
+        )
         return {
             'checkpoint_version': CHECKPOINT_VERSION,
             'created_at_utc': datetime.now(timezone.utc).isoformat(),
@@ -872,9 +891,39 @@ class SatelliteTrainer:
                 'seq_len': int(getattr(self.model, 'seq_len', config.SEQ_LEN)),
                 'pred_len': int(self.full_pred_len or getattr(self.model, 'pred_len', config.PRED_LEN)),
                 'time_step_hours': float(config.TIME_STEP_HOURS),
+                'allow_partial_horizon': bool(
+                    getattr(config, 'ALLOW_PARTIAL_HORIZON', False)
+                ),
+                'min_effective_pred_ratio': float(
+                    getattr(config, 'MIN_EFFECTIVE_PRED_RATIO', 0.5)
+                ),
                 'coordinate_frame': state_frame,
                 'time_scale': time_scale,
                 'state_units': {'position': 'km', 'velocity': 'km/s'},
+                'task_mode': task_mode,
+                'input_mode': input_mode,
+                'input_history_source': {
+                    'sgp4_absolute': 'sgp4',
+                    'residual_history': 'observed_or_numerical_minus_sgp4',
+                    'target_absolute': 'observed_or_numerical_absolute',
+                }[input_mode],
+                'target_representation': (
+                    'residual' if config.RESIDUAL_LEARNING else 'absolute'
+                ),
+                'target_source': label_provenance.get('source'),
+                'baseline_source': 'sgp4',
+                'graph_state_source': graph_state_source,
+                'forecast_origin_definition': 'last_input_timestamp_utc',
+                'future_covariate_source': (
+                    'space_weather_timeline'
+                    if config.INCLUDE_SPACE_WEATHER_FEATURES else 'none'
+                ),
+                'input_normalization': {
+                    'enabled': self.use_normalization,
+                    'representation': input_mode,
+                    'position_scale_km': input_position_scale,
+                    'velocity_scale_km_s': input_velocity_scale,
+                },
                 'input_dim': int(getattr(self.model, 'input_dim', config.NODE_FEATURE_DIM)),
                 'edge_attr_dim': int(getattr(self.model, 'edge_attr_dim', config.EDGE_ATTR_DIM)),
                 'edge_feature_set': str(config.EDGE_FEATURE_SET),
@@ -886,6 +935,7 @@ class SatelliteTrainer:
                 'incremental_graph_update': bool(config.INCREMENTAL_GRAPH_UPDATE),
                 'phase_threshold_deg': float(config.PHASE_THRESHOLD_DEG),
                 'altitude_threshold_km': float(config.ALTITUDE_THRESHOLD_KM),
+                'split_group_column': getattr(config, 'SPLIT_GROUP_COLUMN', None),
             },
             'label_provenance': label_provenance,
             'split_contract': {
@@ -893,6 +943,7 @@ class SatelliteTrainer:
                 'satellite_level_isolation': bool(
                     getattr(config, 'SATELLITE_LEVEL_ISOLATION', True)
                 ),
+                'group_column': getattr(config, 'SPLIT_GROUP_COLUMN', None),
                 'seed': int(getattr(config, 'RANDOM_SEED', 42)),
             },
             'model': model_summary,
@@ -901,6 +952,40 @@ class SatelliteTrainer:
                 'torch': str(torch.__version__),
                 'cuda': torch.version.cuda,
                 'platform': sys.platform,
+                'reproducibility': {
+                    'seed': int(getattr(config, 'RANDOM_SEED', 42)),
+                    'deterministic_training': bool(
+                        getattr(config, 'DETERMINISTIC_TRAINING', True)
+                    ),
+                    'deterministic_algorithms_enabled': bool(
+                        torch.are_deterministic_algorithms_enabled()
+                    ),
+                    'deterministic_warn_only': bool(
+                        torch.is_deterministic_algorithms_warn_only_enabled()
+                        if hasattr(torch, 'is_deterministic_algorithms_warn_only_enabled')
+                        else getattr(config, 'DETERMINISTIC_WARN_ONLY', True)
+                    ),
+                    'cudnn_deterministic': bool(torch.backends.cudnn.deterministic),
+                    'cudnn_benchmark': bool(torch.backends.cudnn.benchmark),
+                    'float32_matmul_precision': (
+                        torch.get_float32_matmul_precision()
+                        if hasattr(torch, 'get_float32_matmul_precision') else None
+                    ),
+                    'cuda_sdp': {
+                        'flash': bool(torch.backends.cuda.flash_sdp_enabled()),
+                        'memory_efficient': bool(
+                            torch.backends.cuda.mem_efficient_sdp_enabled()
+                        ),
+                        'math': bool(torch.backends.cuda.math_sdp_enabled()),
+                    } if all(
+                        hasattr(torch.backends.cuda, name)
+                        for name in (
+                            'flash_sdp_enabled',
+                            'mem_efficient_sdp_enabled',
+                            'math_sdp_enabled',
+                        )
+                    ) else None,
+                },
             },
             'seed': int(getattr(config, 'RANDOM_SEED', 42)),
         }
@@ -996,7 +1081,19 @@ class SatelliteTrainer:
                 'graph_strategy': str(config.GRAPH_STRATEGY),
                 'knn_k': int(config.KNN_K),
                 'incremental_graph_update': bool(config.INCREMENTAL_GRAPH_UPDATE),
+                'allow_partial_horizon': bool(
+                    getattr(config, 'ALLOW_PARTIAL_HORIZON', False)
+                ),
             }
+            dataset = self._training_dataset()
+            if dataset is not None:
+                exact_contract.update({
+                    'task_mode': str(getattr(dataset, 'task_mode', config.TASK_MODE)),
+                    'input_mode': str(getattr(dataset, 'input_mode', config.MODEL_INPUT_MODE)),
+                    'graph_state_source': str(
+                        getattr(dataset, 'graph_state_source', 'sgp4_absolute')
+                    ),
+                })
             for key, current_value in exact_contract.items():
                 if key in data_contract and data_contract[key] != current_value:
                     raise ValueError(
@@ -1011,11 +1108,61 @@ class SatelliteTrainer:
                     f"checkpoint max_distance_km mismatch for {path}: "
                     f"checkpoint={saved_distance}, current={config.MAX_DISTANCE}"
                 )
+            saved_min_pred_ratio = data_contract.get('min_effective_pred_ratio')
+            if saved_min_pred_ratio is not None and not math.isclose(
+                float(saved_min_pred_ratio),
+                float(getattr(config, 'MIN_EFFECTIVE_PRED_RATIO', 0.5)),
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            ):
+                raise ValueError(
+                    f"checkpoint min_effective_pred_ratio mismatch for {path}: "
+                    f"checkpoint={saved_min_pred_ratio}, "
+                    f"current={getattr(config, 'MIN_EFFECTIVE_PRED_RATIO', 0.5)}"
+                )
             state_units = data_contract.get('state_units')
             if state_units is not None and state_units != {
                 'position': 'km', 'velocity': 'km/s'
             }:
                 raise ValueError(f"checkpoint state_units are unsupported for {path}: {state_units}")
+            input_normalization = data_contract.get('input_normalization')
+            if isinstance(input_normalization, dict) and dataset is not None:
+                current_input_mode = str(
+                    getattr(dataset, 'input_mode', getattr(config, 'MODEL_INPUT_MODE', 'sgp4_absolute'))
+                )
+                if current_input_mode == 'residual_history':
+                    default_input_position_scale = config.SCALE.POS_RESIDUAL_STD
+                    default_input_velocity_scale = config.SCALE.VEL_RESIDUAL_STD
+                else:
+                    default_input_position_scale = config.SCALE.POS_LEO_MEAN
+                    default_input_velocity_scale = config.SCALE.VEL_LEO_MEAN
+                expected_input_contract = {
+                    'enabled': bool(getattr(dataset, 'normalize_state', True)),
+                    'representation': current_input_mode,
+                    'position_scale_km': float(
+                        getattr(dataset, 'input_position_scale', default_input_position_scale)
+                    ),
+                    'velocity_scale_km_s': float(
+                        getattr(dataset, 'input_velocity_scale', default_input_velocity_scale)
+                    ),
+                }
+                for key, current_value in expected_input_contract.items():
+                    if key not in input_normalization:
+                        raise ValueError(
+                            f"checkpoint input_normalization is missing {key}: {path}"
+                        )
+                    saved_value = input_normalization[key]
+                    if isinstance(current_value, float):
+                        matches = math.isclose(
+                            float(saved_value), current_value, rel_tol=1e-9, abs_tol=1e-12
+                        )
+                    else:
+                        matches = saved_value == current_value
+                    if not matches:
+                        raise ValueError(
+                            f"checkpoint input_normalization.{key} mismatch for {path}: "
+                            f"checkpoint={saved_value}, current={current_value}"
+                        )
 
         saved_provenance = checkpoint.get('label_provenance') or manifest.get(
             'label_provenance'

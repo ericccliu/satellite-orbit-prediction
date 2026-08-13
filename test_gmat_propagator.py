@@ -271,6 +271,9 @@ def test_force_fingerprint_ignores_execution_only_settings():
         relocated_inventory, propagation, initialization="tle_sgp4_switch"
     )
     assert first["force_model_fingerprint"] == second["force_model_fingerprint"]
+    assert first["force_model"]["mass_kg"] == propagation.mass_kg
+    assert first["force_model"]["area_m2"] == propagation.cross_section_m2
+    assert first["force_model"]["include_drag"] is True
 
     changed_icrf = dict(inventory)
     changed_icrf["icrf_sha256"] = "f" * 64

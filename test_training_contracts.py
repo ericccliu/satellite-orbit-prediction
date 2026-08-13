@@ -274,8 +274,19 @@ def test_checkpoint_preserves_interpretation_contract(tmp_path):
     assert checkpoint["normalization"]["position_scale_km"] == trainer.pos_scale
     assert checkpoint["data_contract"]["pred_len"] == trainer.full_pred_len
     assert checkpoint["data_contract"]["graph_strategy"] == config.GRAPH_STRATEGY
+    assert checkpoint["data_contract"]["allow_partial_horizon"] == bool(
+        config.ALLOW_PARTIAL_HORIZON
+    )
+    assert checkpoint["data_contract"]["min_effective_pred_ratio"] == pytest.approx(
+        config.MIN_EFFECTIVE_PRED_RATIO
+    )
     assert checkpoint["manifest"]["label_provenance"]["source"] == "unknown"
     assert checkpoint["manifest"]["runtime"]["torch"] == str(torch.__version__)
+    reproducibility = checkpoint["manifest"]["runtime"]["reproducibility"]
+    assert reproducibility["seed"] == config.RANDOM_SEED
+    assert reproducibility["deterministic_algorithms_enabled"] == bool(
+        torch.are_deterministic_algorithms_enabled()
+    )
 
     lightweight = torch.load(
         tmp_path / "model_simplified.pth", map_location="cpu", weights_only=False
@@ -296,6 +307,25 @@ def test_checkpoint_rejects_wrong_normalization_scale():
     }
 
     with pytest.raises(ValueError, match="position_scale_km mismatch"):
+        trainer._validate_checkpoint_contract(checkpoint)
+
+
+def test_checkpoint_rejects_horizon_policy_mismatch(monkeypatch):
+    trainer = _trainer()
+    manifest = trainer._checkpoint_manifest()
+    checkpoint = {
+        "residual_learning": config.RESIDUAL_LEARNING,
+        "normalization": manifest["normalization"],
+        "data_contract": manifest["data_contract"],
+        "manifest": manifest,
+    }
+
+    monkeypatch.setattr(
+        config,
+        "ALLOW_PARTIAL_HORIZON",
+        not checkpoint["data_contract"]["allow_partial_horizon"],
+    )
+    with pytest.raises(ValueError, match="allow_partial_horizon mismatch"):
         trainer._validate_checkpoint_contract(checkpoint)
 
 

@@ -588,10 +588,6 @@ async def main():
 
                 print(f"🔁  多步滚动预测: {rollout_steps} 步，每步 {config.TIME_STEP_HOURS} 小时，共约 {rollout_steps * config.TIME_STEP_HOURS:.2f} 小时")
 
-                # 预取基线（用于残差模式下构造绝对轨迹）
-                baseline_positions = {sid: np.array(service.satellite_db.loc[sid]['positions']) for sid in valid_ids}
-                baseline_velocities = {sid: np.array(service.satellite_db.loc[sid]['velocities']) for sid in valid_ids}
-
                 # 为每颗卫星准备收集容器
                 collected = {sid: [] for sid in valid_ids}
 
@@ -609,31 +605,16 @@ async def main():
 
                         # y_step 可能是 6 维 [x,y,z,vx,vy,vz] 或 3 维
                         if y_step.shape[-1] == 6:
-                            pos_res = y_step[:3]
-                            vel_res = y_step[3:]
+                            abs_pos = y_step[:3]
                         elif y_step.shape[-1] == 3:
-                            pos_res = y_step
-                            vel_res = None
+                            abs_pos = y_step
                         else:
                             print(f"⚠️  {sid} 第{k}步输出维度异常：{y_step.shape}，跳过")
                             continue
 
-                        # 残差模式：根据实际加载的模型类型决定是否叠加基线
-                        # 关键修正：使用 force_absolute 标志而非全局 config.RESIDUAL_LEARNING
-                        is_residual_model = not force_absolute  # residual 模型时 force_absolute=False
-                        
-                        if is_residual_model and (not config.PREDICTION_DECOUPLE_BASELINE):
-                            # 残差模型输出：需要叠加 SGP4 基线才能得到绝对坐标
-                            idx = config.SEQ_LEN + k
-                            if idx < baseline_positions[sid].shape[0]:
-                                base_pos = baseline_positions[sid][idx]
-                                abs_pos = base_pos + pos_res
-                            else:
-                                # 超出基线范围时，退化为残差近似
-                                abs_pos = pos_res
-                        else:
-                            # 绝对模型输出：直接使用反归一化的坐标
-                            abs_pos = pos_res
+                        # The service public contract is already an absolute
+                        # state in km/km/s, independent of checkpoint training
+                        # representation.  Adding SGP4 here would double count.
 
                         # 数值健壮性：NaN/Inf 处理
                         if not np.all(np.isfinite(abs_pos)):
@@ -643,10 +624,7 @@ async def main():
                             else:
                                 # 回退到基线或上一帧，保持连续性
                                 did_fallback = False
-                                if is_residual_model and 'base_pos' in locals() and np.all(np.isfinite(base_pos)):
-                                    abs_pos = base_pos
-                                    did_fallback = True
-                                elif collected[sid]:
+                                if collected[sid]:
                                     abs_pos = collected[sid][-1]
                                     did_fallback = True
                                 else:
@@ -677,11 +655,6 @@ async def main():
                     valid_ids, prediction_horizon=args.prediction_horizon
                 )
                 
-                # 是否为残差模型（需要叠加 SGP4 基线）
-                is_residual_model = not force_absolute
-                print(f"[调试] 模型类型: {'残差模式' if is_residual_model else '绝对模式'}, force_absolute={force_absolute}")
-                print(f"[调试] PREDICTION_DECOUPLE_BASELINE: {config.PREDICTION_DECOUPLE_BASELINE}")
-                
                 for sat_id, data in predictions_response.items():
                     raw_traj = np.array(data['mean_trajectory'])
                     print(f"\n[调试] {sat_id} 原始预测形状: {raw_traj.shape}")
@@ -700,32 +673,7 @@ async def main():
                     
                     print(f"[调试] {sat_id} 位置预测范围: x∈[{pos_pred[:, 0].min():.3f}, {pos_pred[:, 0].max():.3f}] km")
                     
-                    # 残差模型：需要叠加 SGP4 基线
-                    if is_residual_model and (not config.PREDICTION_DECOUPLE_BASELINE):
-                        print(f"[调试] {sat_id} 进入残差处理分支")
-                        if sat_id in service.satellite_db.index:
-                            baseline_pos = np.array(service.satellite_db.loc[sat_id]['positions'])
-                            print(f"[调试] {sat_id} 基线形状: {baseline_pos.shape}")
-                            # 从 SEQ_LEN 开始取预测步数对应的基线
-                            start_idx = config.SEQ_LEN
-                            end_idx = start_idx + pos_pred.shape[0]
-                            print(f"[调试] {sat_id} 基线索引范围: [{start_idx}:{end_idx}]")
-                            if end_idx <= baseline_pos.shape[0]:
-                                baseline_segment = baseline_pos[start_idx:end_idx]
-                                print(f"[调试] {sat_id} 基线片段范围: x∈[{baseline_segment[:, 0].min():.1f}, {baseline_segment[:, 0].max():.1f}] km")
-                                print(f"[调试] {sat_id} 残差范围: x∈[{pos_pred[:, 0].min():.3f}, {pos_pred[:, 0].max():.3f}] km")
-                                traj = pos_pred + baseline_segment
-                                print(f"[调试] {sat_id} ✅ 残差 + 基线 = x∈[{traj[:, 0].min():.1f}, {traj[:, 0].max():.1f}] km")
-                            else:
-                                print(f"⚠️  {sat_id} 基线长度不足（需要 {end_idx}，仅有 {baseline_pos.shape[0]}），直接使用残差输出")
-                                traj = pos_pred
-                        else:
-                            print(f"⚠️  {sat_id} 未找到基线数据，直接使用残差输出")
-                            traj = pos_pred
-                    else:
-                        # 绝对模型：直接使用输出
-                        print(f"[调试] {sat_id} 绝对模式：直接使用模型输出")
-                        traj = pos_pred
+                    traj = pos_pred
 
                     # 检查数值有效性
                     if traj.size == 0:

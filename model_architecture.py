@@ -701,7 +701,10 @@ class OptimizedTemporalTransformer(nn.Module):
         self.num_heads = max(1, int(num_heads))
         self.head_dim  = int(input_dim) // self.num_heads
         self.use_flash_attention = bool(
-            use_flash_attention and hasattr(torch.backends.cuda, "sdp_kernel"))
+            use_flash_attention
+            and hasattr(torch.backends.cuda, "sdp_kernel")
+            and not torch.are_deterministic_algorithms_enabled()
+        )
         if self.use_flash_attention and (self.head_dim % 8 != 0):
             self.use_flash_attention = False
 

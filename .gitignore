@@ -25,6 +25,7 @@ gmat-win-R*/
 
 # Runtime data and generated artifacts
 data/
+tle_archive/
 checkpoints/
 results/
 logs/

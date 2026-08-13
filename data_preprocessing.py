@@ -29,6 +29,27 @@ except ImportError:
     _HPOP_AVAILABLE = False
     logger.warning("hpop_propagator 模块未找到，HPOP功能不可用")
 
+
+def parse_propagation_start_utc(value) -> datetime:
+    """Parse an explicit timezone-aware ISO-8601 propagation start."""
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        raw = value.strip()
+        if raw.endswith(('Z', 'z')):
+            raw = f"{raw[:-1]}+00:00"
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"PROPAGATION_START_UTC must be ISO-8601 with a UTC offset: {value!r}"
+            ) from exc
+    else:
+        raise ValueError("PROPAGATION_START_UTC must be a non-empty ISO-8601 value")
+    if parsed.tzinfo is None:
+        raise ValueError("PROPAGATION_START_UTC must include an explicit UTC offset")
+    return parsed.astimezone(timezone.utc)
+
 def _process_single_satellite_wrapper(sat_id: str, tle_lines: List[str], time_points_dt: List[datetime]) -> Optional[Dict]:
     """
     顶级封装函数，用于并行处理
@@ -243,10 +264,22 @@ class DataPreprocessor:
         
         # 修正时间步生成逻辑，使其更清晰
         if time_steps is None:
-            now = ts.now()
+            configured_start = getattr(config, 'PROPAGATION_START_UTC', None)
+            if configured_start is None:
+                start_time = ts.now()
+            else:
+                start_datetime = parse_propagation_start_utc(configured_start)
+                start_time = ts.from_datetime(start_datetime)
+                logger.info(
+                    "Using fixed propagation start UTC: %s",
+                    start_datetime.isoformat(),
+                )
             # 使用更明确的单位转换，Skyfield的时间单位是天
             time_step_days = config.TIME_STEP_HOURS / 24.0
-            time_steps = [now + i * time_step_days for i in range(int(config.TOTAL_HOURS / config.TIME_STEP_HOURS))]
+            time_steps = [
+                start_time + i * time_step_days
+                for i in range(int(config.TOTAL_HOURS / config.TIME_STEP_HOURS))
+            ]
         
         # 转换时间步为datetime格式 (HPOP需要)
         time_points_dt = []
@@ -297,8 +330,23 @@ class DataPreprocessor:
             # turned into synthetic residual labels when HPOP is unavailable.
             # Explicit absolute mode: SGP4 states with no synthetic residual.
             tasks = [(sat_id, tle_lines, time_points_dt) for sat_id, tle_lines in tle_data.items()]
-            with Pool() as pool:
-                results = [r for r in pool.starmap(_process_single_satellite_wrapper, tasks) if r is not None]
+            configured_workers = max(
+                1, int(getattr(config, 'SGP4_PARALLEL_WORKERS', 1) or 1)
+            )
+            num_workers = min(configured_workers, len(tasks))
+            if num_workers > 1:
+                with Pool(processes=num_workers) as pool:
+                    results = [
+                        result
+                        for result in pool.starmap(_process_single_satellite_wrapper, tasks)
+                        if result is not None
+                    ]
+            else:
+                results = []
+                for task in tasks:
+                    result = _process_single_satellite_wrapper(*task)
+                    if result is not None:
+                        results.append(result)
         
         satellites = {res['sat_id']: res for res in results if res is not None}
         
@@ -311,6 +359,22 @@ class DataPreprocessor:
             return pd.DataFrame()
         
         df = pd.DataFrame.from_dict(satellites, orient='index')
+
+        # Benchmark subsets encode their source constellation in each TLE name
+        # as ``group::satellite``. Preserve that identity as data rather than
+        # relying on a later filename or row-order convention.
+        satellite_ids = [str(value) for value in df.index]
+        if any('::' in satellite_id for satellite_id in satellite_ids):
+            constellation_ids = []
+            for satellite_id in satellite_ids:
+                prefix, separator, _ = satellite_id.partition('::')
+                if not separator or not prefix.strip():
+                    raise ValueError(
+                        "All satellite IDs must use a non-empty 'constellation::name' "
+                        "prefix when constellation identity is present"
+                    )
+                constellation_ids.append(prefix.strip())
+            df['constellation_id'] = constellation_ids
 
         # 数据清洗与派生特征
         if getattr(config, 'ENABLE_DATA_CLEANING', True):
@@ -426,6 +490,7 @@ class DataPreprocessor:
                 'sgp4_positions': sgp4_positions.copy(),
                 'sgp4_velocities': sgp4_velocities.copy(),
                 'label_source': 'sgp4_absolute',
+                **DataPreprocessor._tle_forecast_metadata(sat, time_steps),
             }
 
             return result
@@ -565,6 +630,7 @@ class DataPreprocessor:
                 # 残差统计
                 'pos_residual_rms_km': pos_residual_rms,
                 'vel_residual_rms_km_s': vel_residual_rms,
+                **DataPreprocessor._tle_forecast_metadata(sat, time_steps),
             }
             
             return result
@@ -572,6 +638,36 @@ class DataPreprocessor:
         except Exception as e:
             logger.warning(f"HPOP处理卫星{sat_id}失败: {e}")
             return None
+
+    @staticmethod
+    def _tle_forecast_metadata(sat, time_steps) -> Dict:
+        """Capture forecast-origin metadata available from the input TLE."""
+        tle_epoch = sat.epoch.utc_datetime()
+        if tle_epoch.tzinfo is None:
+            tle_epoch = tle_epoch.replace(tzinfo=timezone.utc)
+        else:
+            tle_epoch = tle_epoch.astimezone(timezone.utc)
+        first_time = time_steps[0]
+        sequence_start = (
+            first_time.utc_datetime()
+            if hasattr(first_time, 'utc_datetime')
+            else first_time
+        )
+        if sequence_start.tzinfo is None:
+            sequence_start = sequence_start.replace(tzinfo=timezone.utc)
+        else:
+            sequence_start = sequence_start.astimezone(timezone.utc)
+        mean_motion_rev_per_day = float(sat.model.no_kozai) * 1440.0 / (2.0 * np.pi)
+        return {
+            'tle_epoch_utc': tle_epoch.isoformat(),
+            'sequence_start_utc': sequence_start.isoformat(),
+            'tle_age_hours_at_sequence_start': (
+                sequence_start - tle_epoch
+            ).total_seconds() / 3600.0,
+            'tle_bstar': float(sat.model.bstar),
+            'tle_mean_motion_rev_per_day': mean_motion_rev_per_day,
+            'forecast_origin_definition': 'last_input_timestamp_utc',
+        }
 
     @staticmethod
     def identify_orbit_shells(satellites_df: pd.DataFrame) -> pd.Series:

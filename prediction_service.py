@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import math
 from typing import Dict, Iterable, List, Optional, Sequence
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
@@ -72,7 +73,7 @@ class SatellitePredictionService:
 
         self._satellite_df = None
         self._model = None
-        self._dataset_cache: dict[tuple[int, int, str], SatelliteDataset] = {}
+        self._dataset_cache: dict[tuple[int, int, str, str], SatelliteDataset] = {}
         self._prediction_cache: dict[int, Dict[str, Dict[str, list]]] = {}
         self._node_ids: List = []
         self._model_seq_len: Optional[int] = None
@@ -302,6 +303,114 @@ class SatellitePredictionService:
                 raise RuntimeError(
                     "Incremental graph mode conflicts with checkpoint data contract"
                 )
+
+        graph_source = data_contract.get("graph_state_source")
+        if graph_source is not None and graph_source != "sgp4_absolute":
+            raise RuntimeError(
+                "Online inference requires graph_state_source='sgp4_absolute'; "
+                f"checkpoint declares {graph_source!r}"
+            )
+
+    @staticmethod
+    def _input_mode_from_contract(data_contract, representation: str) -> str:
+        if isinstance(data_contract, dict) and data_contract.get("input_mode") is not None:
+            mode = str(data_contract["input_mode"]).strip().lower()
+        else:
+            mode = "residual_history" if representation == "residual" else "target_absolute"
+            logger.warning(
+                "Legacy checkpoint has no input_mode contract; preserving historical %s semantics",
+                mode,
+            )
+        if mode not in {"sgp4_absolute", "residual_history", "target_absolute"}:
+            raise RuntimeError(f"Unsupported checkpoint input_mode={mode!r}")
+        return mode
+
+    @staticmethod
+    def _validate_input_source_contract(satellites_df, data_contract, representation: str) -> str:
+        """Prove that the runtime history can satisfy the checkpoint's causal input contract."""
+        mode = SatellitePredictionService._input_mode_from_contract(
+            data_contract, representation
+        )
+        columns = set(satellites_df.columns)
+        if mode in {"sgp4_absolute", "residual_history"}:
+            required = {"sgp4_positions", "sgp4_velocities"}
+            missing = sorted(required - columns)
+            if missing:
+                raise RuntimeError(
+                    f"Checkpoint input_mode={mode!r} requires missing columns: {missing}"
+                )
+        if mode == "residual_history":
+            required = {"positions", "velocities"}
+            missing = sorted(required - columns)
+            if missing:
+                raise RuntimeError(
+                    "Observation-assisted residual history is unavailable; missing "
+                    f"columns: {missing}"
+                )
+            has_observed_residual = False
+            for _, row in satellites_df.iterrows():
+                try:
+                    position = np.asarray(row["positions"], dtype=float)
+                    velocity = np.asarray(row["velocities"], dtype=float)
+                    base_position = np.asarray(row["sgp4_positions"], dtype=float)
+                    base_velocity = np.asarray(row["sgp4_velocities"], dtype=float)
+                    count = min(len(position), len(velocity), len(base_position), len(base_velocity))
+                    if count <= 0:
+                        continue
+                    pos_delta = np.max(np.abs(position[:count] - base_position[:count]))
+                    vel_delta = np.max(np.abs(velocity[:count] - base_velocity[:count]))
+                    if pos_delta > 1e-9 or vel_delta > 1e-12:
+                        has_observed_residual = True
+                        break
+                except (TypeError, ValueError, KeyError):
+                    continue
+            if not has_observed_residual:
+                raise RuntimeError(
+                    "This checkpoint requires real observed/numerical residual history, but the "
+                    "runtime data contains only SGP4 (positions == sgp4_positions). Refusing an "
+                    "all-zero residual input. Retrain with input_mode='sgp4_absolute' for TLE-only "
+                    "deployment, or provide observation-assisted history."
+                )
+        if mode == "target_absolute" and representation == "residual":
+            raise RuntimeError(
+                "Residual checkpoint declares target_absolute input without an explicit supported "
+                "deployment contract"
+            )
+        input_normalization = (
+            data_contract.get("input_normalization")
+            if isinstance(data_contract, dict)
+            else None
+        )
+        if input_normalization is not None:
+            if not isinstance(input_normalization, dict):
+                raise RuntimeError("checkpoint input_normalization must be a mapping")
+            if input_normalization.get("representation") != mode:
+                raise RuntimeError(
+                    "checkpoint input_normalization representation conflicts with input_mode"
+                )
+            if not isinstance(input_normalization.get("enabled"), bool):
+                raise RuntimeError("checkpoint input_normalization requires boolean enabled")
+            for key in ("position_scale_km", "velocity_scale_km_s"):
+                try:
+                    scale = float(input_normalization[key])
+                except (KeyError, TypeError, ValueError):
+                    raise RuntimeError(
+                        f"checkpoint input_normalization requires numeric {key}"
+                    ) from None
+                if not math.isfinite(scale) or scale <= 0:
+                    raise RuntimeError(
+                        f"checkpoint input_normalization has invalid {key}={scale!r}"
+                    )
+        task_mode = (
+            str(data_contract.get("task_mode", "tracking_assisted")).strip().lower()
+            if isinstance(data_contract, dict)
+            else "tracking_assisted"
+        )
+        if task_mode == "tle_only" and mode != "sgp4_absolute":
+            raise RuntimeError(
+                f"task_mode='tle_only' is incompatible with input_mode={mode!r}"
+            )
+        return mode
 
     @staticmethod
     def _validate_state_reference_contract(data_contract) -> None:
@@ -726,6 +835,16 @@ class SatellitePredictionService:
                 else:
                     config.SCALE.POS_LEO_MEAN = float(contract["position_scale_km"])
                     config.SCALE.VEL_LEO_MEAN = float(contract["velocity_scale_km_s"])
+                input_contract = (
+                    self._data_contract.get("input_normalization")
+                    if isinstance(self._data_contract, dict)
+                    else None
+                )
+                if isinstance(input_contract, dict):
+                    input_mode = str(input_contract.get("representation", ""))
+                    if input_mode == "sgp4_absolute":
+                        config.SCALE.POS_LEO_MEAN = float(input_contract["position_scale_km"])
+                        config.SCALE.VEL_LEO_MEAN = float(input_contract["velocity_scale_km_s"])
             yield
         finally:
             if scale_original_values is not None:
@@ -932,6 +1051,34 @@ class SatellitePredictionService:
                         "force_absolute conflicts with legacy checkpoint residual_learning=True"
                     )
         data_contract = self._extract_data_contract(state)
+        manifest = state.get("manifest") if isinstance(state, dict) else None
+        checkpoint_version = (
+            state.get("checkpoint_version")
+            if isinstance(state, dict)
+            else None
+        )
+        if checkpoint_version is None and isinstance(manifest, dict):
+            checkpoint_version = manifest.get("checkpoint_version")
+        if (
+            checkpoint_version is not None
+            and int(checkpoint_version) >= 3
+            and (
+                not isinstance(data_contract, dict)
+                or not isinstance(data_contract.get("input_normalization"), dict)
+            )
+        ):
+            raise RuntimeError(
+                "checkpoint version 3+ requires an explicit input_normalization contract"
+            )
+        checkpoint_representation = (
+            normalization_contract["representation"]
+            if normalization_contract is not None
+            else legacy_representation
+            or ("absolute" if self.force_absolute else "residual")
+        )
+        self._validate_input_source_contract(
+            self._satellite_df, data_contract, checkpoint_representation
+        )
         self._validate_satellite_time_contract(self._satellite_df, data_contract)
         self._validate_graph_data_contract(data_contract)
         self._validate_state_reference_contract(data_contract)
@@ -1167,6 +1314,11 @@ class SatellitePredictionService:
             return "absolute"
         return "residual" if bool(getattr(config, "RESIDUAL_LEARNING", False)) else "absolute"
 
+    def _dataset_input_mode(self) -> str:
+        return self._input_mode_from_contract(
+            self._data_contract, self._dataset_representation()
+        )
+
     def _get_dataset(self, pred_len: int) -> SatelliteDataset:
         model_seq_len = self._require_model_seq_len()
         model_pred_len = self._require_model_pred_len()
@@ -1178,7 +1330,8 @@ class SatellitePredictionService:
         if self._satellite_df is None:
             raise RuntimeError("satellite_db must be set before building an inference dataset")
         representation = self._dataset_representation()
-        cache_key = (model_seq_len, pred_len, representation)
+        input_mode = self._dataset_input_mode()
+        cache_key = (model_seq_len, pred_len, representation, input_mode)
         if cache_key in self._dataset_cache:
             return self._dataset_cache[cache_key]
         dataset = SatelliteDataset(
@@ -1188,6 +1341,7 @@ class SatellitePredictionService:
             pred_len=pred_len,
             force_absolute=self.force_absolute,
             inference_representation=representation,
+            input_mode=input_mode,
         )
         self._dataset_cache[cache_key] = dataset
         return dataset
@@ -1225,6 +1379,29 @@ class SatellitePredictionService:
                     "Dataset velocity scale conflicts with checkpoint normalization contract: "
                     f"checkpoint={expected_vel}, dataset={actual_vel}"
                 )
+            input_contract = (
+                self._data_contract.get("input_normalization")
+                if isinstance(self._data_contract, dict)
+                else None
+            )
+            if isinstance(input_contract, dict):
+                expected_input_mode = str(input_contract.get("representation", ""))
+                if getattr(dataset, "input_mode", None) != expected_input_mode:
+                    raise RuntimeError(
+                        "Dataset input mode conflicts with checkpoint input normalization: "
+                        f"checkpoint={expected_input_mode}, dataset={getattr(dataset, 'input_mode', None)}"
+                    )
+                for field, attribute in (
+                    ("position_scale_km", "input_position_scale"),
+                    ("velocity_scale_km_s", "input_velocity_scale"),
+                ):
+                    expected = float(input_contract[field])
+                    actual = float(getattr(dataset, attribute))
+                    if not math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-12):
+                        raise RuntimeError(
+                            f"Dataset {attribute} conflicts with checkpoint input normalization: "
+                            f"checkpoint={expected}, dataset={actual}"
+                        )
             return expected_pos, expected_vel
 
         if getattr(dataset, "normalize_state", True) is False:
@@ -1487,6 +1664,7 @@ class SatellitePredictionService:
                 pred_len=requested_horizon,
                 force_absolute=self.force_absolute,
                 inference_representation=self._dataset_representation(),
+                input_mode=self._dataset_input_mode(),
             )
             pos_scale, vel_scale = self._state_scales_for_dataset(temp_dataset)
             add_baseline = not getattr(config, "PREDICTION_DECOUPLE_BASELINE", False)
